@@ -30,9 +30,12 @@ Meshtastic version.
   10 MULTIPART, 11 CONTROL, 15 RAW_CUSTOM), bits 6–7 version.
 - Path: a `path_len` byte (top 2 bits = hash size − 1, low 6
   bits = hop count) followed by that many hash bytes. Flood
-  repeaters append their own hash — the first byte of their
-  Ed25519 public key (hash size 1 in practice). Max path 64
-  bytes.
+  repeaters append their own hash — the first bytes of their
+  Ed25519 public key, **in the packet's own hash size**. Bench
+  evidence (2026-12-05): the MeshCore app's Canada preset
+  sends flood traffic with **3-byte** hashes (Edmonton's
+  convention is in fact the app preset's), while DIRECT
+  adverts use 1-byte. Max path 64 bytes.
 - Dedup: every node keeps a seen-table of packet hashes —
   SHA-256 over (payload-type byte ‖ payload). The hash does NOT
   cover the path, so the same packet arriving by different
