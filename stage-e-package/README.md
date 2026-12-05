@@ -1,4 +1,4 @@
-# Stage E — the package (v0.5.0)
+# Stage E — the package (v0.5.1)
 
 Everything the Meshtastic station grew, rebuilt on the
 MeshCore core: WiFi dashboard, decoded terminal, settings,
@@ -62,3 +62,21 @@ Firmware Update card behind the settings code: upload the
 into it; Revert flips back when the other slot holds a valid
 image. From here on, upgrades never touch the (broken) BOOT
 button or the identity.
+
+## Test result — 2026-12-05
+
+PASSED on the bench. App-flash at 0x10000 preserved the
+identity (boot: pubkey B4539DD5… loaded, not regenerated).
+WiFi via the `w` prompt, NTP synced, dashboard live at
+multipassmc.local with the MESHCORE badge lit. The hourly
+advert fired on both profiles (TX origin, len 115) and a web
+message ("hello mesh") went out on both (len 37); seen-table
+tracked both. OTA card correctly reported app0 running with
+a valid fallback in app1 (Stage D 0.4.0).
+
+Two cosmetic bugs found in Chad's screenshots, fixed in
+**0.5.1** (the first OTA payload): the KPI sub-row read
+"new undefined" (page JS used sd.newPkt, the JSON field is
+"new"), and terminal timestamps were UTC (configTime
+overwrites the TZ env — the Manitoba TZ is now asserted
+after it). Still open: MQTT broker setup via the `m` prompt.

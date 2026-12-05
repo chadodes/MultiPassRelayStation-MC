@@ -86,7 +86,7 @@
 #include <SHA256.h>
 #include <AES.h>
 
-#define FW_REV "0.5.0"
+#define FW_REV "0.5.1"
 
 // ---- Pins ---------------------------------------------------------------
 #define LORA_SCK 25
@@ -674,9 +674,9 @@ static void wifiService()
       Serial.print(WiFi.localIP());
       Serial.print(F("  (http://multipassmc.local)"));
       Serial.println();
+      configTime(0, 0, "pool.ntp.org", "time.nist.gov");
       setenv("TZ", "CST6CDT,M3.2.0/2,M11.1.0/2", 1);
       tzset();
-      configTime(0, 0, "pool.ntp.org", "time.nist.gov");
       MDNS.begin("multipassmc");
       if (!webStarted) {
         startWeb();
@@ -685,6 +685,8 @@ static void wifiService()
     }
     if (!timeValid && time(nullptr) > 1700000000) {
       timeValid = true;
+      setenv("TZ", "CST6CDT,M3.2.0/2,M11.1.0/2", 1);
+      tzset();
       Serial.println(F("NTP time synced"));
     }
   } else {
@@ -2023,7 +2025,7 @@ function sideCard(sd){
   +'<div class="kpi"><div class="kv">'+(sd.txRepeat+sd.txBridge+sd.txOrigin)+'</div><div class="kl">transmitted</div></div>'
   +'<div class="kpi"><div class="kv">'+sd.txBridge+'</div><div class="kl">bridged</div></div>'
   +'<div class="kpi"><div class="kv">'+sd.noise.toFixed(1)+'</div><div class="kl">noise dBm</div></div></div>'
-  +'<div class="srows"><div>new '+sd.newPkt+'</div><div>dup '+sd.dup+'</div><div>repeat '+sd.txRepeat+'</div><div>origin '+sd.txOrigin+'</div><div>busy '+sd.txBusy+'</div><div>util '+sd.util.toFixed(1)+'%</div></div>'
+  +'<div class="srows"><div>new '+sd.new+'</div><div>dup '+sd.dup+'</div><div>repeat '+sd.txRepeat+'</div><div>origin '+sd.txOrigin+'</div><div>busy '+sd.txBusy+'</div><div>util '+sd.util.toFixed(1)+'%</div></div>'
   +'<div class="lastline">'+(sd.last?sd.last:'—')+'</div></div>';
 }
 function applySettings(j){
