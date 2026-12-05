@@ -126,7 +126,11 @@ web settings (defaults "Multipass Relay MC" / "MPMC").
 
 ## 6. What carries over from the Meshtastic station
 
-- The whole dashboard: KPI cards, per-radio counters, noise
+- The whole dashboard: protocol badge pair in the header
+  (Chad's design, 2026-12-05 — the running protocol glows lime,
+  the other sits dimmed; on this build MESHCORE glows and
+  MESHTASTIC is dimmed, the mirror of the Meshtastic station's
+  rev 0.9.2), KPI cards, per-radio counters, noise
   floor + 24 h history graphs (1h/6h/12h/24h), channel
   utilisation, the retro terminal, settings behind the 4-digit
   code (profiles, TX power knobs, RX boost), forwarding ON/OFF,
@@ -177,6 +181,18 @@ web settings (defaults "Multipass Relay MC" / "MPMC").
 
 Bin naming: `multipassmc-stage-<x>-v<rev>.bin`; the rev is
 printed in the boot banner. Stage A starts at v0.1.0.
+
+## 8a. Future: protocol switching
+
+Chad's end goal (2026-12-05) is switching a station between
+Meshtastic and MeshCore duty. A combined dual-stack image
+will not fit a 1,280 KiB app slot, but both firmwares share
+the board and partition table — so the plausible route is an
+OTA slot-swap: upload the other protocol's firmware to the
+idle slot from either dashboard and reboot into it, with
+WiFi/MQTT settings carried in a shared NVS layout. The header
+badge pair (§6) is the visible placeholder for that switch.
+Not scheduled; recorded so the design stays possible.
 
 ## 9. Hardware
 
