@@ -1,64 +1,64 @@
-# Stage D — the bridge (v0.4.0)
+# Stage E — the package (v0.5.0)
 
-Both radios repeat, and the two profiles are bridged. A NEW
-flood packet on either side queues two jobs in a shared 6-deep
-TX queue: a **bridge copy** on the other radio (due first —
-that side has never heard the packet) and a **same-side
-repeat**, each after an airtime-aware delay. The appended
-packet is identical for both jobs: the station's hash added
-in the packet's own hash size, so a Canada 3-byte path stays
-3-byte when it crosses to Private Fast.
+Everything the Meshtastic station grew, rebuilt on the
+MeshCore core: WiFi dashboard, decoded terminal, settings,
+web messaging, originated adverts, MQTT for Home Assistant,
+and OTA updates. The bridge itself (Stage D) is unchanged
+underneath.
 
-MeshCore manners, ported faithfully:
+**Flash this stage app-only at 0x10000** — the identity
+(B4539D…) and NVS survive. The factory image is for fresh
+boards / recovery only (it wipes NVS, identity included).
 
-- Hearing a packet again **cancels its still-queued same-side
-  repeat** (someone else did the job) — counter `suppressed=`.
-  Bridge copies are never cancelled.
-- Guards: per-side TX airtime cap 6 s per rolling minute and
-  a bridge cap of 20/min per direction — counter `guard=`.
-- A job whose target radio is mid-reception defers 150 ms
-  instead of trampling the packet — counter `defer=`.
+## Dashboard — http://multipassmc.local
 
-Counters per side gain `txBridge`; stats add a TX summary
-line (bridges per side, guard / suppressed / defer totals,
-queue depth). LED red blinks now fire from both radios.
+Same Opus-styled page as the Meshtastic station, badges
+flipped: **MESHCORE glowing**, MESHTASTIC dimmed. Header
+pills (forwarding, 1-second uptime, heap %, seen/TX queue,
+WiFi, MQTT, OTA slot), per-side KPI cards (profile + params,
+RX/TX/bridged, noise floor, channel utilisation, last
+packet), the retro terminal, and per-radio noise-floor
+history graphs (1h/6h/12h/24h).
 
-## Bench acceptance
+The terminal decodes what the protocol lets it: adverts
+(name + node type from the app data) and **Public channel
+messages**, decrypted on-device with MeshCore's published
+public-channel key (AES-128-ECB + truncated HMAC-SHA256,
+ported from MeshCore's own Utils). Private channels and DMs
+stay opaque; relaying never decrypts.
 
-Two passes with one companion:
+## Settings (4-digit code, default 1234)
 
-1. Companion on **Canada**: send a Public message. Serial
-   should show `NEW FLOOD GRP_TXT` → `queued bridge + repeat`
-   → `R2 TX bridge …` then `R1 TX repeat …`, both with the
-   path grown by the station's hash.
-2. Companion on **Private Fast** (918.0,250,7,5): send again.
-   Mirror image: `R1 TX bridge`, `R2 TX repeat`.
+Station name (used in adverts and as the message sender),
+per-radio **community profile table** — Canada, Manitoba,
+Edmonton (Canada air params; their differences are
+conventions), NEO CR8, SCARCS 909.0, Private Fast — and a
+live forwarding ON/OFF switch. Saving profiles reboots the
+station. Serial: `w` WiFi prompt, `m` MQTT prompt, `r`
+forwarding toggle (1/2/b/s/c/h as before).
 
-Pass = both directions cross, paths correct, no packet
-repeated twice by the station, counters reconcile
-(tx totals = jobs fired; guard/suppressed/defer explained).
+## Originated traffic
 
-## Test result — 2026-12-05
+- **Web messaging**: broadcast on the Public channel from
+  both profiles at once, as "<station name>: <text>".
+- **Adverts**: signed Ed25519 adverts (type=repeater, name
+  flag) ~30 s after NTP sync, then hourly, plus a "Send
+  advert now" button. Gated on NTP — MeshCore adverts carry
+  real timestamps.
 
-PASSED both directions. Pass 1 (companion on Canada): NEW
-FLOOD GRP_TXT → queued bridge + repeat → `R2 TX bridge` then
-`R1 TX repeat`, path [3B x 1], len 40. Pass 2 (companion on
-Private Fast): mirror image — `R2 TX repeat`, `R1 TX bridge`.
-A DualBooter FLOOD advert (122 B) also crossed both ways
-(len 127 out); its DIRECT twin was heard but correctly not
-bridged. Counters reconciled throughout; guard / suppressed /
-defer all 0. (On the Private Fast side the repeat can fire
-before the bridge — its airtime is ~4x shorter; both jobs
-always fired exactly once.)
+## MQTT / Home Assistant
 
-**Identity note:** the Stage D flash was a factory image,
-which pads NVS blank — the Stage C keypair was wiped and the
-station generated a new identity: pubkey **B4539DD5…F325**,
-path hash 1B=**B4**, 3B=**B4539D**. The old BC69CB key is
-unrecoverable and nothing depended on it. Lesson recorded:
-upgrade flashes from Stage E on are **app-only at 0x10000**
-so the identity and settings survive.
+Topics under `multipassmc/` (`state` every 30 s retained,
+`availability` with LWT, `last_message` for decoded public
+texts). Discovery publishes 13 sensors (per-side RX/TX/
+bridged, noise, utilisation, heap, seen table, last public
+message) as one device. Broker is set with the serial `m`
+prompt — credentials never live in the repo.
 
-Cosmetic: the flashed 0.4.0 still prints "stage C (repeater)"
-in its boot banner (label only). Fixed in the source tree;
-ships with Stage E.
+## OTA
+
+Firmware Update card behind the settings code: upload the
+**-app.bin**, it writes the idle slot, verifies, reboots
+into it; Revert flips back when the other slot holds a valid
+image. From here on, upgrades never touch the (broken) BOOT
+button or the identity.
