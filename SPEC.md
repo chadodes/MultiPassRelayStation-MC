@@ -87,9 +87,28 @@ Meshtastic station's preset system, translated). Defaults:
 - Side A: Chad's CA/US community profile — 910.525 MHz,
   BW 62.5 kHz, SF7, CR 4/5, 22 dBm (the settings his MeshCore
   nodes already run).
-- Side B: OPEN — to be chosen with Chad (see §10). The profile
-  table will be filled from the MeshCore firmware's own
-  regional defaults at build time.
+- Side B: **Private Fast** (decided 2026-12-05) — Chad's own
+  local profile for his own nodes: 918.0 MHz, BW 250 kHz, SF7,
+  CR 4/5, 22 dBm. ~4x the airtime speed of Side A in exchange
+  for ~6 dB of link budget — the right trade for local nodes.
+  918.0 sits in the quiet gap between the LoRaWAN US915
+  uplink block (ends 914.9) and downlink block (starts 923.3),
+  ~7.5 MHz clear of Side A (two radios in one box) and clear
+  of the Meshtastic station's 906.875 / 908.750.
+
+Community profiles (research 2026-12-05): Canadian MeshCore
+communities have converged on the one USA/Canada preset —
+Edmonton, Montreal, BC Interior, Ottawa/Toronto/Quinte all
+publish 910.525 / 62.5 / SF7 / CR5. They differ in conventions,
+not radio settings: Edmonton uses 3-byte path hashes, one
+Ontario group recommends CR8 (a receiver adapts to CR from the
+LoRa header, so no separate side is needed), and one community
+publishes 909.000 MHz. The settings page therefore also ships
+a **community profile table** (radio params + path-hash size +
+region scope per entry: Manitoba, Edmonton, SCARCS 909.000,
+NEO CR8, Private Fast) — a "province switcher" that adopts a
+community's conventions wholesale. All Canadian options live
+in 902–928 MHz, so the stock antennas cover every profile.
 
 Board rules carry over unchanged: LR1121 high-power PA only
 (force HP PA / >14 dBm), LDO regulator mode (never DCDC on
@@ -169,13 +188,11 @@ COM4; app-only upgrades at 0x10000 once OTA exists.
 
 ## 10. Open questions for Chad
 
-1. Side B's default profile — which second MeshCore island do
-   you actually want to reach? (Another local group on
-   different settings? A wide/fast profile? We can also ship
-   A = CA/US and B = CA/US and let the settings page decide
-   later — Stages A–C don't care.)
+1. ~~Side B's default profile~~ — ANSWERED 2026-12-05:
+   Private Fast (see §4).
 2. Flood-only bridging in v1 (direct routes left alone) —
-   matches repeater behaviour; confirm that's the intent.
+   matches repeater behaviour. Working assumption: yes;
+   Chad to object if not.
 3. Repo stays public like the others, with the same rule:
    no credentials, no private keys, ever.
 
