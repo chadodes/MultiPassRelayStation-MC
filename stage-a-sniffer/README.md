@@ -46,5 +46,7 @@ DualBooter's DIRECT + FLOOD adverts (122 B, name decoded from
 app data). The two adverts carry different packet hashes
 because each advert transmission has its own timestamp and
 signature — expected MeshCore behaviour, not a dedup miss.
-Side B (Private Fast) check follows the same runbook: set a
-node to 918.0,250,7,5 and send.
+Side B confirmed the same day: with the companion set to
+918.0,250,7,5 the same three packet types arrived on R2
+(rx=3, parsed=3, parseFail=0; RSSI ~-54, SNR 11.3 — the wider
+bandwidth costs a few dB, as expected). Stage A closed.
