@@ -111,3 +111,5 @@ partner marker), so factory images are refused. The store
 also restores one-tap switching after a normal update
 overwrites the partner's slot.
 Rev 0.8.1: loader hostname is now meshtoy.local (mDNS + DHCP), per MeshToys spec 6.5.
+Rev 0.8.2: marketplace staging fix - the store holds one image, so a download now frees the stored partner first (the 1,408 KiB store cannot hold both), and stream writes are checked byte-for-byte.
+Rev 0.8.3: marketplace marker scan rewritten as a binary-safe memcmp scan (the String-based scan could not see past NUL bytes, so downloads failed the identity check), and all marker scanners now require a plausible version after the marker so a firmware cannot match its own embedded search string.
