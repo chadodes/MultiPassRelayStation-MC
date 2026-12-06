@@ -87,7 +87,7 @@
 #include <SHA256.h>
 #include <AES.h>
 
-#define FW_REV "0.7.1"
+#define FW_REV "0.7.2"
 
 // ---- Pins ---------------------------------------------------------------
 #define LORA_SCK 25
@@ -2179,7 +2179,7 @@ footer a{color:var(--cyan)}
 <div class="protos"><span class="proto off" title="Not running"><svg viewBox="0 0 24 24" aria-hidden="true"><polyline points="4,18 8,6 12,14 16,6 20,18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/><circle cx="4" cy="18" r="1.9" fill="currentColor"/><circle cx="8" cy="6" r="1.9" fill="currentColor"/><circle cx="12" cy="14" r="1.9" fill="currentColor"/><circle cx="16" cy="6" r="1.9" fill="currentColor"/><circle cx="20" cy="18" r="1.9" fill="currentColor"/></svg>MESHTASTIC</span><span class="proto on" title="Running protocol"><svg viewBox="0 0 24 24" aria-hidden="true"><g stroke="currentColor" stroke-width="1.6"><line x1="12" y1="12" x2="12" y2="4"/><line x1="12" y1="12" x2="19" y2="8"/><line x1="12" y1="12" x2="19" y2="16"/><line x1="12" y1="12" x2="12" y2="20"/><line x1="12" y1="12" x2="5" y2="16"/><line x1="12" y1="12" x2="5" y2="8"/></g><circle cx="12" cy="4" r="1.9" fill="currentColor"/><circle cx="19" cy="8" r="1.9" fill="currentColor"/><circle cx="19" cy="16" r="1.9" fill="currentColor"/><circle cx="12" cy="20" r="1.9" fill="currentColor"/><circle cx="5" cy="16" r="1.9" fill="currentColor"/><circle cx="5" cy="8" r="1.9" fill="currentColor"/><circle cx="12" cy="12" r="2.4" fill="currentColor"/></svg>MESHCORE</span></div>
 <div class="pills">
 <span class="pill on" id="fwdPill">Forwarding</span>
-<span class="pill" id="wifiPill">WiFi &mdash;</span>
+<span class="pill" id="wifiPill">WiFi &mdash;</span> <span class="pill" id="mqttPill">MQTT &mdash;</span>
 <span class="pill">Uptime <b id="upV">&mdash;</b></span>
 <span class="pill">Heap <b id="heapV">&mdash;</b> <b id="heapP"></b></span>
 <span class="pill">Seen <b id="seenV">&mdash;</b></span>
@@ -2367,6 +2367,7 @@ function poll(){
     $("revV").textContent=j.rev;
     var fp=$("fwdPill"); fp.textContent=j.forwarding?"\u25CF Forwarding ON":"\u25CB Forwarding OFF"; fp.className="pill "+(j.forwarding?"on":"off");
     $("wifiPill").textContent=j.wifi.ip?("WiFi "+j.wifi.ssid+" \u00B7 "+j.wifi.ip+" \u00B7 "+j.wifi.rssi+" dBm"):"WiFi \u2014";
+    var mq=$("mqttPill"); if(j.mqtt){ if(!j.mqtt.broker){ mq.textContent="MQTT not set"; mq.className="pill"; mq.style.color=""; } else if(j.mqtt.connected){ mq.textContent="MQTT connected"; mq.className="pill on"; mq.style.color=""; } else { mq.textContent="MQTT offline"; mq.className="pill"; mq.style.color="#e8a33d"; } }
     $("heapV").textContent=Math.round(j.freeHeap/1024)+" KB";
     var pct=j.heapTotal?Math.round(j.freeHeap*100/j.heapTotal):0;
     var hp=$("heapP"); hp.textContent="("+pct+"% free)"; hp.style.color=pct>=40?"var(--lime)":pct>=20?"#ffb02e":"#ff5a5a";
