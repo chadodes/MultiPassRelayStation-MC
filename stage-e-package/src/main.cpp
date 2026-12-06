@@ -87,7 +87,7 @@
 #include <SHA256.h>
 #include <AES.h>
 
-#define FW_REV "0.7.0"
+#define FW_REV "0.7.1"
 
 // ---- Pins ---------------------------------------------------------------
 #define LORA_SCK 25
@@ -1596,11 +1596,11 @@ static void handleJson()
        "\",\"otherValid\":" + String(otherSlotValid() ? "true" : "false") +
        "},";
   partnerScan(false);
-  j += "\"partner\":\"slotPartner\":" +
+  j += "\"partner\":{\"slotPartner\":" +
        String(pSlotPartner ? "true" : "false") + ",\"slotRev\":\"" + pSlotRev +
        "\",\"slotValid\":" + String(otherSlotValid() ? "true" : "false") +
        ",\"stored\":" + String(pStored ? "true" : "false") +
-       ",\"storedRev\":\"" + pStoredRev + ",\"storedSize\":" +
+       ",\"storedRev\":\"" + pStoredRev + "\",\"storedSize\":" +
        String(pStoredSize) + "},";
   j += "\"identity\":{\"pub\":\"" + hexPrefix(kPubKey, 4) +
        "\",\"hash1\":\"" + hexPrefix(kPubKey, 1) + "\",\"hash3\":\"" +
