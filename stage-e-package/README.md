@@ -110,3 +110,4 @@ validates the upload (standalone app image segment walk +
 partner marker), so factory images are refused. The store
 also restores one-tap switching after a normal update
 overwrites the partner's slot.
+Rev 0.8.1: loader hostname is now meshtoy.local (mDNS + DHCP), per MeshToys spec 6.5.

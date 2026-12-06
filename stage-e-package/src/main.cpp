@@ -87,7 +87,7 @@
 #include <SHA256.h>
 #include <AES.h>
 
-#define FW_REV "0.8.0"
+#define FW_REV "0.8.1"
 
 // ---- Pins ---------------------------------------------------------------
 #define LORA_SCK 25
@@ -659,7 +659,7 @@ static void wifiStartAttempt()
   if (wifiSsid.length() == 0)
     return;
   WiFi.mode(WIFI_STA);
-  WiFi.setHostname("multipassmc");
+  WiFi.setHostname("meshtoy");
   WiFi.begin(wifiSsid.c_str(), wifiPass.c_str());
   lastWifiTryMs = millis();
 }
@@ -678,7 +678,7 @@ static void wifiService()
       configTime(0, 0, "pool.ntp.org", "time.nist.gov");
       setenv("TZ", "CST6CDT,M3.2.0/2,M11.1.0/2", 1);
       tzset();
-      MDNS.begin("multipassmc");
+      MDNS.begin("meshtoy");
       if (!webStarted) {
         startWeb();
         webStarted = true;
