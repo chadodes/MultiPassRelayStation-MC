@@ -218,3 +218,5 @@ COM4; app-only upgrades at 0x10000 once OTA exists.
 ---
 
 Designed by Chad Ringström, 2026 · Niverville, Manitoba
+
+**Update (Dec 5, 2026):** the slot-swap switcher shipped — MC v0.7.0 + Meshtastic v0.10.0, using the shared SPIFFS partition as an on-board partner-image store (fully offline, no NAS). See the stage-e READMEs.

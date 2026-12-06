@@ -1,4 +1,4 @@
-# Stage E — the package (v0.6.0)
+# Stage E — the package (v0.7.0)
 
 Everything the Meshtastic station grew, rebuilt on the
 MeshCore core: WiFi dashboard, decoded terminal, settings,
@@ -94,3 +94,19 @@ toggle, and the same Messaging / Settings / Firmware cards.
 Only the knobs stayed behind (MeshCore profiles are fixed at
 22 dBm). /json gained parsed / parseFail / crcFail / guard /
 suppressed / deferred per side for the card sub-lines.
+
+## v0.7.0 — on-device protocol switcher
+
+Built with the Meshtastic station's 0.10.0. Each firmware
+carries a marker string ("multipass-proto:meshcore rev:0.7.0");
+the dashboard's Firmware card can now store the partner
+station's app image in the board's SPIFFS partition (the
+1,408 KiB spiffs slot both builds share) and switch protocols
+with one tap — no internet, no NAS, nothing to carry. Switch
+logic: partner marker found in the other app slot → boot flip;
+else a stored partner image → flash it into the other slot;
+else a valid older build in the other slot → boot it. Storing
+validates the upload (standalone app image segment walk +
+partner marker), so factory images are refused. The store
+also restores one-tap switching after a normal update
+overwrites the partner's slot.
