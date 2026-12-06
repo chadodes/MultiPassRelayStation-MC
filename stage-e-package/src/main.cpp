@@ -87,7 +87,7 @@
 #include <SHA256.h>
 #include <AES.h>
 
-#define FW_REV "0.7.2"
+#define FW_REV "0.8.0"
 
 // ---- Pins ---------------------------------------------------------------
 #define LORA_SCK 25
@@ -1812,6 +1812,7 @@ static bool otaError = false;
 // sits in the other slot (a boot flip) or in the SPIFFS store at
 // /partner.bin (flash + boot). A normal update that overwrites the
 // partner's slot is healed from the store.
+static bool scanFileFor(File &f, const String &prefix, String &revOut);
 static const char kProtoMarker[] = "multipass-proto:meshcore rev:" FW_REV;
 static const char kPartnerPrefix[] = "multipass-proto:meshtastic rev:";
 #define PARTNER_FILE "/partner.bin"
@@ -1928,6 +1929,7 @@ static void partnerScan(bool force)
     if (f) {
       pStoredSize = f.size();
       pStored = scanFileMarker(f, pStoredRev);
+      if (!pStored) { f.seek(0); pStored = scanFileFor(f, "meshtoy:", pStoredRev); }
       f.close();
     }
   }
@@ -2033,6 +2035,483 @@ static void handleSwitch()
                  "{\"error\":\"no partner firmware in the other slot or the on-board store\"}");
 }
 
+
+// ---- MeshToys marketplace client (MeshToys SPEC v0.1, section 6) -------
+// Browses the toys.json catalog from the MeshToys repo, downloads a toy
+// into the shared on-board store (the same file the protocol switcher
+// stages into), verifies it (size, SHA-256, image structure, identity
+// marker + rev) and leaves install to the existing Switch flow, which
+// only ever writes the idle slot.
+#include <HTTPClient.h>
+#include <WiFiClientSecure.h>
+#include "mbedtls/sha256.h"
+
+static const char kToyId[] = "multipass-meshcore";
+static const char kManifestUrl[] =
+    "https://raw.githubusercontent.com/chadodes/MeshToys/main/toys.json";
+static const char kProfileName[] = "tlora-dual-1280";
+#define MAX_TOYS 12
+#define TOY_TMP_FILE "/toy.tmp"
+#define MANIFEST_FILE "/toys.json"
+
+struct ToyEntry {
+  String id, name, desc, version, url, sha, marker;
+  uint32_t size = 0;
+  bool base = false;
+};
+static ToyEntry gToys[MAX_TOYS];
+static int gToyCount = -1;  // -1 = not parsed yet
+static String gManifestError;
+static String gManifestUpdated;
+static String gSlotRev[MAX_TOYS];
+static String gStoreToyId, gStoreToyRev;
+static uint32_t gToyScanMs = 0;
+
+static bool scanPartitionFor(const esp_partition_t *part, const String &prefix,
+                             String &revOut)
+{
+  const size_t mlen = prefix.length();
+  const size_t CH = 4096, KEEP = 64;
+  static uint8_t buf[4096 + 64];
+  size_t overlap = 0;
+  for (uint32_t off = 0; off < part->size; off += CH) {
+    size_t want = part->size - off;
+    if (want > CH) want = CH;
+    if (esp_partition_read(part, off, buf + overlap, want) != ESP_OK)
+      return false;
+    size_t total = overlap + want;
+    size_t limit = (off + want >= part->size) ? total : (total > KEEP ? total - KEEP : 0);
+    for (size_t i = 0; i + mlen <= limit; i++) {
+      if (memcmp(buf + i, prefix.c_str(), mlen) == 0) {
+        char v[20];
+        size_t n = 0;
+        for (size_t k = i + mlen; k < total && n < 19; k++) {
+          char c = (char)buf[k];
+          if ((c >= '0' && c <= '9') || c == '.') v[n++] = c; else break;
+        }
+        v[n] = 0;
+        revOut = v;
+        return true;
+      }
+    }
+    overlap = total > KEEP ? KEEP : total;
+    memmove(buf, buf + total - overlap, overlap);
+  }
+  return false;
+}
+
+static bool scanFileFor(File &f, const String &prefix, String &revOut)
+{
+  const size_t mlen = prefix.length();
+  static uint8_t buf[4096];
+  size_t pos = 0;
+  String tail;
+  while (true) {
+    int n = f.read(buf, sizeof(buf));
+    if (n <= 0) return false;
+    String chunk = tail;
+    for (int i = 0; i < n; i++) chunk += (char)buf[i];
+    int at = chunk.indexOf(prefix);
+    if (at >= 0) {
+      String rest = chunk.substring(at + mlen);
+      String v;
+      for (size_t k = 0; k < rest.length(); k++) {
+        char c = rest[k];
+        if ((c >= '0' && c <= '9') || c == '.') v += c; else break;
+      }
+      if (v.length() > 0) {
+        revOut = v;
+        return true;
+      }
+      // marker straddles the read boundary: the tail carry finds it
+      // again in the next chunk with its version attached
+    }
+    tail = chunk.length() > 80 ? chunk.substring(chunk.length() - 80) : chunk;
+    pos += n;
+    (void)pos;
+  }
+}
+
+static int verCmp(const String &a, const String &b)
+{
+  int pa[4] = {0, 0, 0, 0}, pb[4] = {0, 0, 0, 0};
+  int n = 0;
+  for (size_t i = 0; i <= a.length() && n < 4; i++) {
+    if (i == a.length() || a[i] == '.') n++;
+    else if (a[i] >= '0' && a[i] <= '9') pa[n] = pa[n] * 10 + (a[i] - '0');
+  }
+  n = 0;
+  for (size_t i = 0; i <= b.length() && n < 4; i++) {
+    if (i == b.length() || b[i] == '.') n++;
+    else if (b[i] >= '0' && b[i] <= '9') pb[n] = pb[n] * 10 + (b[i] - '0');
+  }
+  for (int i = 0; i < 4; i++)
+    if (pa[i] != pb[i]) return pa[i] > pb[i] ? 1 : -1;
+  return 0;
+}
+
+static String jsonStr(const String &obj, const char *key)
+{
+  String pat = String("\"") + key + "\"";
+  int p = obj.indexOf(pat);
+  if (p < 0) return "";
+  int c = obj.indexOf(':', p + pat.length());
+  if (c < 0) return "";
+  int q1 = obj.indexOf('"', c);
+  if (q1 < 0) return "";
+  int q2 = obj.indexOf('"', q1 + 1);
+  if (q2 < 0) return "";
+  return obj.substring(q1 + 1, q2);
+}
+
+static long jsonInt(const String &obj, const char *key)
+{
+  String pat = String("\"") + key + "\"";
+  int p = obj.indexOf(pat);
+  if (p < 0) return 0;
+  int c = obj.indexOf(':', p + pat.length());
+  if (c < 0) return 0;
+  size_t i = c + 1;
+  while (i < obj.length() && obj[i] == ' ') i++;
+  long v = 0;
+  while (i < obj.length() && obj[i] >= '0' && obj[i] <= '9') {
+    v = v * 10 + (obj[i] - '0');
+    i++;
+  }
+  return v;
+}
+
+static bool parseManifest()
+{
+  gToyCount = 0;
+  gManifestError = "";
+  File f = SPIFFS.open(MANIFEST_FILE, "r");
+  if (!f) {
+    gManifestError = "no catalog cached yet - Refresh needs internet";
+    return false;
+  }
+  String s = f.readString();
+  f.close();
+  if (s.indexOf("\"schema\":1") < 0 && s.indexOf("\"schema\": 1") < 0) {
+    gManifestError = "unsupported catalog schema";
+    return false;
+  }
+  if (s.indexOf(kProfileName) < 0) {
+    gManifestError = "catalog targets a different partition profile";
+    return false;
+  }
+  gManifestUpdated = jsonStr(s, "updated");
+  int pos = s.indexOf("\"toys\"");
+  if (pos < 0) {
+    gManifestError = "catalog has no toys list";
+    return false;
+  }
+  int i = pos;
+  while (gToyCount < MAX_TOYS) {
+    int open = s.indexOf('{', i);
+    if (open < 0) break;
+    int depth = 0, close = -1;
+    for (int k = open; k < (int)s.length(); k++) {
+      if (s[k] == '{') depth++;
+      else if (s[k] == '}' && --depth == 0) { close = k; break; }
+    }
+    if (close < 0) break;
+    String obj = s.substring(open, close + 1);
+    ToyEntry &t = gToys[gToyCount];
+    t.id = jsonStr(obj, "id");
+    t.name = jsonStr(obj, "name");
+    t.desc = jsonStr(obj, "description");
+    t.version = jsonStr(obj, "version");
+    t.url = jsonStr(obj, "url");
+    t.sha = jsonStr(obj, "sha256");
+    t.marker = jsonStr(obj, "marker");
+    t.size = (uint32_t)jsonInt(obj, "size");
+    t.base = obj.indexOf("\"base\":true") >= 0 || obj.indexOf("\"base\": true") >= 0;
+    if (t.id.length() && t.url.length() && t.marker.length()) gToyCount++;
+    i = close + 1;
+  }
+  if (!gToyCount) gManifestError = "catalog parsed but lists no usable toys";
+  return gToyCount > 0;
+}
+
+static void toysScan(bool force)
+{
+  if (!force && gToyScanMs && (int32_t)(millis() - gToyScanMs) < 30000) return;
+  gToyScanMs = millis();
+  const esp_partition_t *other = otherAppPartition();
+  for (int i = 0; i < gToyCount; i++) {
+    gSlotRev[i] = "";
+    if (other && gToys[i].marker.length())
+      scanPartitionFor(other, gToys[i].marker + " rev:", gSlotRev[i]);
+  }
+  gStoreToyId = "";
+  gStoreToyRev = "";
+  File f = SPIFFS.open(PARTNER_FILE, "r");
+  if (f) {
+    for (int i = 0; i < gToyCount; i++) {
+      f.seek(0);
+      String r;
+      if (scanFileFor(f, gToys[i].marker + " rev:", r)) {
+        gStoreToyId = gToys[i].id;
+        gStoreToyRev = r;
+        break;
+      }
+    }
+    f.close();
+  }
+}
+
+enum DlState : uint8_t { DL_IDLE, DL_START, DL_STREAM, DL_DONE, DL_ERROR };
+static DlState gDlState = DL_IDLE;
+static String gDlId, gDlError;
+static uint32_t gDlReceived = 0, gDlTotal = 0, gDlLastMs = 0;
+static ToyEntry *gDlToy = nullptr;
+static WiFiClientSecure gDlSec;
+static HTTPClient gDlHttp;
+static WiFiClient *gDlStream = nullptr;
+static File gDlFile;
+static mbedtls_sha256_context gDlSha;
+
+static void dlFail(const String &why)
+{
+  if (gDlState == DL_STREAM) mbedtls_sha256_free(&gDlSha);
+  gDlError = why;
+  gDlState = DL_ERROR;
+  if (gDlFile) gDlFile.close();
+  gDlHttp.end();
+  gDlStream = nullptr;
+  SPIFFS.remove(TOY_TMP_FILE);
+}
+
+static void dlFinish()
+{
+  if (gDlFile) gDlFile.close();
+  gDlHttp.end();
+  gDlStream = nullptr;
+  unsigned char digest[32];
+  mbedtls_sha256_finish(&gDlSha, digest);
+  mbedtls_sha256_free(&gDlSha);
+  char hex[65];
+  for (int i = 0; i < 32; i++) sprintf(hex + i * 2, "%02x", digest[i]);
+  hex[64] = 0;
+  File f = SPIFFS.open(TOY_TMP_FILE, "r");
+  if (!f) {
+    gDlState = DL_ERROR;
+    gDlError = "staged file lost";
+    return;
+  }
+  size_t sz = f.size();
+  String rev, why;
+  bool ok = true;
+  if (sz != gDlToy->size) { ok = false; why = "size mismatch"; }
+  else if (gDlToy->sha != hex) { ok = false; why = "SHA-256 mismatch"; }
+  else if (!fileImageOk(f, sz)) { ok = false; why = "not a standalone app image"; }
+  else {
+    f.seek(0);
+    if (!scanFileFor(f, gDlToy->marker + " rev:", rev) || rev != gDlToy->version) {
+      ok = false;
+      why = "identity marker mismatch";
+    }
+  }
+  f.close();
+  if (!ok) {
+    SPIFFS.remove(TOY_TMP_FILE);
+    gDlState = DL_ERROR;
+    gDlError = why;
+    return;
+  }
+  SPIFFS.remove(PARTNER_FILE);
+  SPIFFS.rename(TOY_TMP_FILE, PARTNER_FILE);
+  partnerScan(true);
+  gToyScanMs = 0;
+  toysScan(true);
+  gDlState = DL_DONE;
+}
+
+static void dlService()
+{
+  if (gDlState == DL_START) {
+    if (!gDlToy) {
+      gDlState = DL_ERROR;
+      gDlError = "internal error";
+      return;
+    }
+    gDlSec.setInsecure();
+    if (!gDlHttp.begin(gDlSec, gDlToy->url)) {
+      gDlState = DL_ERROR;
+      gDlError = "bad download URL";
+      return;
+    }
+    gDlHttp.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+    gDlHttp.addHeader("User-Agent", "MeshToys-Base/1.0");
+    int code = gDlHttp.GET();
+    if (code != 200) {
+      gDlHttp.end();
+      gDlState = DL_ERROR;
+      gDlError = "HTTP " + String(code);
+      return;
+    }
+    int len = gDlHttp.getSize();
+    gDlTotal = len > 0 ? (uint32_t)len : gDlToy->size;
+    gDlStream = gDlHttp.getStreamPtr();
+    gDlFile = SPIFFS.open(TOY_TMP_FILE, "w");
+    if (!gDlFile) {
+      gDlHttp.end();
+      gDlState = DL_ERROR;
+      gDlError = "cannot open the store file";
+      return;
+    }
+    mbedtls_sha256_init(&gDlSha);
+    mbedtls_sha256_starts(&gDlSha, 0);
+    gDlReceived = 0;
+    gDlLastMs = millis();
+    gDlState = DL_STREAM;
+    return;
+  }
+  if (gDlState == DL_STREAM) {
+    static uint8_t buf[2048];
+    int avail = gDlStream ? gDlStream->available() : 0;
+    if (avail > 0) {
+      int want = avail > (int)sizeof(buf) ? (int)sizeof(buf) : avail;
+      int n = gDlStream->read(buf, want);
+      if (n > 0) {
+        gDlFile.write(buf, n);
+        mbedtls_sha256_update(&gDlSha, buf, n);
+        gDlReceived += n;
+        gDlLastMs = millis();
+      }
+    }
+    if (gDlReceived >= gDlToy->size) {
+      dlFinish();
+      return;
+    }
+    if ((int32_t)(millis() - gDlLastMs) > 20000) {
+      dlFail("download stalled");
+      return;
+    }
+    if (!gDlHttp.connected() && (!gDlStream || gDlStream->available() <= 0))
+      dlFail("connection lost");
+  }
+}
+
+static void handleToys()
+{
+  if (gToyCount < 0) parseManifest();
+  toysScan(false);
+  String j = "{\"ok\":true";
+  if (gManifestError.length())
+    j += ",\"error\":\"" + jsonEscape(gManifestError) + "\"";
+  j += ",\"updated\":\"" + jsonEscape(gManifestUpdated) + "\"";
+  j += ",\"fetched\":";
+  j += SPIFFS.exists(MANIFEST_FILE) ? "true" : "false";
+  j += ",\"download\":{\"state\":\"";
+  switch (gDlState) {
+    case DL_START: j += "start"; break;
+    case DL_STREAM: j += "stream"; break;
+    case DL_DONE: j += "done"; break;
+    case DL_ERROR: j += "error"; break;
+    default: j += "idle";
+  }
+  j += "\",\"id\":\"" + jsonEscape(gDlId) + "\",\"received\":" + String(gDlReceived) +
+       ",\"total\":" + String(gDlTotal) + ",\"error\":\"" + jsonEscape(gDlError) + "\"}";
+  j += ",\"store\":{\"toy\":\"" + jsonEscape(gStoreToyId) + "\",\"rev\":\"" +
+       jsonEscape(gStoreToyRev) + "\"}";
+  j += ",\"toys\":[";
+  for (int i = 0; i < gToyCount; i++) {
+    ToyEntry &t = gToys[i];
+    if (i) j += ",";
+    j += "{\"id\":\"" + jsonEscape(t.id) + "\",\"name\":\"" + jsonEscape(t.name) +
+         "\",\"desc\":\"" + jsonEscape(t.desc) + "\",\"version\":\"" + t.version +
+         "\",\"size\":" + String(t.size) + ",\"base\":" + (t.base ? "true" : "false");
+    String st = "none";
+    if (t.id == kToyId) st = "running";
+    else if (gSlotRev[i].length()) st = "installed";
+    j += ",\"status\":\"" + st + "\",\"installedRev\":\"" + gSlotRev[i] + "\"";
+    j += ",\"staged\":";
+    j += (gStoreToyId == t.id) ? "true" : "false";
+    j += ",\"update\":";
+    bool upd = false;
+    if (t.id == kToyId) upd = verCmp(t.version, FW_REV) > 0;
+    else if (gSlotRev[i].length()) upd = verCmp(t.version, gSlotRev[i]) > 0;
+    j += upd ? "true" : "false";
+    j += "}";
+  }
+  j += "]}";
+  webServer.send(200, "application/json", j);
+}
+
+static void handleToysRefresh()
+{
+  if (!settingsAuthed()) {
+    webServer.send(403, "application/json", "{\"error\":\"locked\"}");
+    return;
+  }
+  if (gDlState == DL_START || gDlState == DL_STREAM) {
+    webServer.send(409, "application/json", "{\"error\":\"a download is running\"}");
+    return;
+  }
+  WiFiClientSecure sec;
+  sec.setInsecure();
+  HTTPClient http;
+  if (!http.begin(sec, kManifestUrl)) {
+    webServer.send(500, "application/json", "{\"error\":\"bad catalog URL\"}");
+    return;
+  }
+  http.addHeader("User-Agent", "MeshToys-Base/1.0");
+  int code = http.GET();
+  if (code != 200) {
+    http.end();
+    webServer.send(502, "application/json",
+                   "{\"error\":\"catalog fetch failed, HTTP " + String(code) + "\"}");
+    return;
+  }
+  String body = http.getString();
+  http.end();
+  File f = SPIFFS.open("/toys.tmp", "w");
+  if (!f) {
+    webServer.send(500, "application/json", "{\"error\":\"cannot cache the catalog\"}");
+    return;
+  }
+  f.print(body);
+  f.close();
+  SPIFFS.remove(MANIFEST_FILE);
+  SPIFFS.rename("/toys.tmp", MANIFEST_FILE);
+  gToyCount = -1;
+  gToyScanMs = 0;
+  if (parseManifest()) {
+    webServer.send(200, "application/json", "{\"ok\":true}");
+  } else {
+    webServer.send(200, "application/json",
+                   "{\"error\":\"" + jsonEscape(gManifestError) + "\"}");
+  }
+}
+
+static void handleToyDownload()
+{
+  if (!settingsAuthed()) {
+    webServer.send(403, "application/json", "{\"error\":\"locked\"}");
+    return;
+  }
+  if (gToyCount < 0) parseManifest();
+  if (gDlState == DL_START || gDlState == DL_STREAM) {
+    webServer.send(409, "application/json", "{\"error\":\"a download is already running\"}");
+    return;
+  }
+  String id = webServer.arg("id");
+  for (int i = 0; i < gToyCount; i++) {
+    if (gToys[i].id == id) {
+      gDlToy = &gToys[i];
+      gDlId = id;
+      gDlError = "";
+      gDlReceived = 0;
+      gDlTotal = gToys[i].size;
+      gDlState = DL_START;
+      webServer.send(200, "application/json", "{\"ok\":true}");
+      return;
+    }
+  }
+  webServer.send(404, "application/json", "{\"error\":\"unknown toy\"}");
+}
 
 static void handleUpdateUpload()
 {
@@ -2310,6 +2789,16 @@ footer a{color:var(--cyan)}
 </div>
 </section>
 </div>
+<section class="card">
+<div class="cardhead"><h2>Marketplace</h2><span class="freq" style="font-size:.78rem;letter-spacing:.16em">MESHTOYS</span></div>
+<div id="mplock"><p class="ex">Unlock Settings above to browse the MeshToys catalog. Downloads are verified (size, SHA-256, identity marker, image structure) and staged in the on-board store; installing writes the idle app slot only.</p></div>
+<div id="mpview" style="display:none">
+<p class="ex" id="mpinfo">Catalog not loaded yet.</p>
+<div id="mptoys"></div>
+<div class="row" style="margin-top:10px"><button id="mprefresh" class="btn">Refresh catalog</button><span id="mpmsg" class="ex"></span></div>
+<div id="mpbarwrap" style="display:none;height:8px;background:var(--line);border-radius:4px;margin-top:8px"><div id="mpbar" style="height:100%;width:0%;background:var(--lime);border-radius:4px"></div></div>
+</div>
+</section>
 <footer>Stats open on the LAN &middot; settings code-protected &middot; firmware rev <span id="revV">&mdash;</span> &middot; JSON at <a href="/json">/json</a> &middot; Designed by Chad Ringström 2026</footer>
 </div>
 <script>
@@ -2345,6 +2834,8 @@ function applySettings(j){
   $("msgview").style.display=locked?"none":"";
   $("uplock").style.display=locked?"":"none";
   $("upview").style.display=locked?"none":"";
+  $("mplock").style.display=locked?"":"none";
+  $("mpview").style.display=locked?"none":"";
   $("msgAs").textContent="BROADCAST \u00B7 PUBLIC \u00B7 AS "+j.identity.hash3;
   if(!locked){
     if(document.activeElement!==$("lname")) $("lname").value=j.settings.name;
@@ -2389,6 +2880,45 @@ function pollLog(){
     if(nearBottom) el.scrollTop=el.scrollHeight;
   }).catch(function(){});
 }
+let mpTimer=null;
+async function mpPost(u,o){ const fd=new FormData(); for(const k in o) fd.append(k,o[k]); const r=await fetch(u,{method:"POST",body:fd}); return r.json(); }
+async function loadToys(){ try{ const j=await (await fetch("/toys")).json(); renderToys(j); }catch(e){} }
+function renderToys(j){
+  const info=$("mpinfo"), box=$("mptoys"); if(!info||!box) return;
+  if(j.error) info.textContent="Catalog: "+j.error;
+  else if(j.fetched) info.textContent="Catalog from the MeshToys repo"+(j.updated?(" (updated "+j.updated+")"):"")+". Downloads verify against the catalog, stage into the on-board store, and install to the idle slot via Protocol switch.";
+  else info.textContent="No catalog cached yet - tap Refresh catalog (needs internet).";
+  const dl=j.download||{state:"idle"};
+  const busy=(dl.state==="start"||dl.state==="stream");
+  box.innerHTML="";
+  (j.toys||[]).forEach(function(t){
+    const d=document.createElement("div");
+    d.style.cssText="border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin-top:8px";
+    const h=document.createElement("div");
+    const nm=document.createElement("b"); nm.textContent=t.name; h.appendChild(nm);
+    const vr=document.createElement("span"); vr.className="ex"; vr.textContent=" v"+t.version+" \u00B7 "+(t.size/1024).toFixed(0)+" KB"; h.appendChild(vr);
+    const st=document.createElement("span"); st.style.cssText="float:right;font-weight:700";
+    if(t.status==="running"){ st.textContent="Running now"; st.style.color="var(--lime)"; if(t.update) st.textContent="Running now \u00B7 update v"+t.version; }
+    else if(t.status==="installed"){ st.textContent="In the other slot (rev "+t.installedRev+")"+(t.update?" \u00B7 update v"+t.version:""); st.style.color="var(--cyan)"; }
+    else { st.textContent="Not installed"; st.style.color="var(--mut)"; }
+    if(t.staged){ st.textContent+=" \u00B7 staged in store"; }
+    h.appendChild(st); d.appendChild(h);
+    const ds=document.createElement("p"); ds.className="ex"; ds.textContent=t.desc; d.appendChild(ds);
+    const b=document.createElement("button"); b.className="btn"; b.textContent=(t.status==="installed"&&t.update)?"Download update":"Download";
+    b.disabled=busy;
+    b.onclick=function(){ dlToy(t.id); };
+    d.appendChild(b);
+    box.appendChild(d);
+  });
+  const bw=$("mpbarwrap"), bar=$("mpbar");
+  if(busy){ bw.style.display=""; const pct=dl.total?Math.floor(100*dl.received/dl.total):0; bar.style.width=pct+"%"; $("mpmsg").textContent="Downloading "+(dl.id||"")+" \u2026 "+pct+"%"; if(!mpTimer) mpTimer=setInterval(loadToys,2000); }
+  else { bw.style.display="none"; if(mpTimer){ clearInterval(mpTimer); mpTimer=null; }
+    if(dl.state==="error") $("mpmsg").textContent="Download failed: "+(dl.error||"unknown");
+    else if(dl.state==="done") $("mpmsg").textContent="Downloaded and verified - staged in the store. Use Protocol switch in the Firmware card to install it."; }
+}
+async function dlToy(id){ $("mpmsg").textContent="Starting download\u2026"; try{ const r=await mpPost("/toy-download",{id:id}); if(r.ok){ if(!mpTimer) mpTimer=setInterval(loadToys,2000); loadToys(); } else $("mpmsg").textContent=r.error||"Could not start the download."; }catch(e){ $("mpmsg").textContent="Request failed."; } }
+$("mprefresh").onclick=async function(){ $("mpmsg").textContent="Fetching catalog\u2026"; try{ const r=await mpPost("/toys-refresh",{}); if(r.ok){ $("mpmsg").textContent="Catalog refreshed."; loadToys(); } else $("mpmsg").textContent=r.error||"Refresh failed."; }catch(e){ $("mpmsg").textContent="Request failed (needs internet)."; } };
+loadToys();
 poll(); pollLog(); setChimeBtn(); setInterval(poll,5000); setInterval(pollLog,2500);
 $("unlockbtn").onclick=function(){
   var fd=new FormData(); fd.append("pin",$("pin").value);
@@ -2527,6 +3057,9 @@ static void startWeb()
   webServer.on("/revert", HTTP_POST, handleRevert);
   webServer.on("/store-partner", HTTP_POST, handleStoreDone, handleStoreUpload);
   webServer.on("/switch", HTTP_POST, handleSwitch);
+  webServer.on("/toys", handleToys);
+  webServer.on("/toys-refresh", HTTP_POST, handleToysRefresh);
+  webServer.on("/toy-download", HTTP_POST, handleToyDownload);
   webServer.begin();
   Serial.println(F("web dashboard up: http://multipassmc.local"));
 }
@@ -2729,6 +3262,7 @@ void setup()
 void loop()
 {
   ledService();
+  dlService();
   wifiService();
   mqttService();
   noiseService();
