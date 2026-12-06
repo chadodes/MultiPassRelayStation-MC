@@ -1,4 +1,4 @@
-# Stage E — the package (v0.5.1)
+# Stage E — the package (v0.6.0)
 
 Everything the Meshtastic station grew, rebuilt on the
 MeshCore core: WiFi dashboard, decoded terminal, settings,
@@ -80,3 +80,17 @@ Two cosmetic bugs found in Chad's screenshots, fixed in
 "new"), and terminal timestamps were UTC (configTime
 overwrites the TZ env — the Manitoba TZ is now asserted
 after it). Still open: MQTT broker setup via the `m` prompt.
+
+## v0.6.0 — Meshtastic-station look and feel
+
+Chad asked for the same look as the Meshtastic station's
+dashboard. The page is now built from that page's own
+stylesheet and card markup: logo block and subtitle, the
+protocol badges top-right in the header (same spot — MESHCORE
+glows here), centred pill row, five-KPI radio cards with the
+noise bar, per-card noise history graph and utilisation bar
+inside each card, the terminal with its prompt line and chime
+toggle, and the same Messaging / Settings / Firmware cards.
+Only the knobs stayed behind (MeshCore profiles are fixed at
+22 dBm). /json gained parsed / parseFail / crcFail / guard /
+suppressed / deferred per side for the card sub-lines.
