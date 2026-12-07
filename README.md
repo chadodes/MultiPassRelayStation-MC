@@ -39,6 +39,8 @@ package. Nothing flashed yet.
 
 ## Hardware notes
 
+**Get the board:** [T-LoRa Dual at LilyGO](https://www.lilygo.cc/3cbm9h) — *affiliate link: buying through it supports this project at no extra cost to you.*
+
 LilyGO T-LoRa Dual (the ESP32-PICO-D4 / dual-LR1121 version):
 the antenna path is wired to the LR1121's high-power PA only
 (force HP PA, >14 dBm), and the board is LDO-designed — DCDC
@@ -48,3 +50,4 @@ USB leads brown out at 22 dBm. Full details in the SPEC.
 ## Credit
 
 Designed by Chad Ringström, 2026 · Niverville, Manitoba
+
