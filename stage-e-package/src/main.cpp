@@ -33,6 +33,14 @@
   original six profiles; originated packets now use each
   side's preset path-hash size when the preset specifies one.
 
+  Rev 0.9.3: terminal log line breaks — #tlines now carries
+  class="line" so its white-space:pre-wrap rule preserves the
+  newlines /log already sent (they collapsed to spaces before).
+  Also per-radio TX power setting (Settings knobs, -9..+22 dBm,
+  NVS txpwr1/txpwr2, default 22 = previous fixed behaviour;
+  HP PA still forced) so the board can run on serial-adapter
+  power that browns out at 22 dBm (11 dBm proven stable).
+
   Rev 0.9.2: Wi-Fi provisioning two ways — Improv Wi-Fi over
   serial (improv-wifi.com/serial: send settings, current
   state, device info, scan) sharing UART0 with the existing
@@ -103,7 +111,7 @@
 #include <SHA256.h>
 #include <AES.h>
 
-#define FW_REV "0.9.2"
+#define FW_REV "0.9.3"
 
 // ---- Pins ---------------------------------------------------------------
 #define LORA_SCK 25
@@ -136,6 +144,7 @@ struct SideConfig {
   uint8_t sf;
   uint8_t cr; // coding rate denominator: 5 => 4/5
   uint8_t hashBytes; // preset path-hash size, 0 = unspecified
+  int8_t txPower = 22; // dBm; HP PA forced at init (only routed PA)
 };
 
 // Community profile table (SPEC.md §4 — the "province
@@ -147,8 +156,9 @@ struct SideConfig {
 // size (0 = preset does not specify one); it steers only
 // packets the station originates — repeats/bridges keep the
 // hash size of the packet being relayed. Region scopes are
-// a transport-code feature. TX power is 22 dBm on every
-// profile, including the 433/868 MHz presets: the LR1121
+// a transport-code feature. TX power is per-radio (Settings,
+// -9..+22 dBm, default 22), independent of profile, including
+// the 433/868 MHz presets: the LR1121
 // tunes there but this board's antenna/PA path is built for
 // 915 MHz, and band legality is the operator's call.
 struct Profile {
@@ -197,6 +207,7 @@ static const Profile kProfiles[] = {
 };
 static const int kNumProfiles = sizeof(kProfiles) / sizeof(kProfiles[0]);
 static int profIdx[2] = {0, 5}; // Canada / Private Fast
+static int8_t txPwr[2] = {22, 22}; // dBm per radio (NVS txpwr1/2)
 static SideConfig sideCfg[2];
 static void rebuildSideCfg()
 {
@@ -209,6 +220,7 @@ static void rebuildSideCfg()
     sideCfg[i].sf = pr.sf;
     sideCfg[i].cr = pr.cr;
     sideCfg[i].hashBytes = pr.hashBytes;
+    sideCfg[i].txPower = txPwr[i];
   }
 }
 
@@ -343,6 +355,8 @@ static void saveSettings()
   prefs.putString("name", stationName);
   prefs.putInt("prof1", profIdx[0]);
   prefs.putInt("prof2", profIdx[1]);
+  prefs.putChar("txpwr1", txPwr[0]);
+  prefs.putChar("txpwr2", txPwr[1]);
   prefs.end();
 }
 
@@ -361,6 +375,8 @@ static void loadSettings()
   stationName = prefs.getString("name", "Multipass MC");
   profIdx[0] = prefs.getInt("prof1", 0);
   profIdx[1] = prefs.getInt("prof2", 5);
+  txPwr[0] = constrain(prefs.getChar("txpwr1", 22), -9, 22);
+  txPwr[1] = constrain(prefs.getChar("txpwr2", 22), -9, 22);
   prefs.end();
   if (profIdx[0] < 0 || profIdx[0] >= kNumProfiles)
     profIdx[0] = 0;
@@ -1407,7 +1423,7 @@ static bool beginRadio(LR1121 &radio, const SideConfig &cfg, const char *name)
   config.spreadingFactor = cfg.sf;
   config.codingRate = cfg.cr;
   config.syncWord = 0x12; // MeshCore: LR1121 private sync word
-  config.power = 22;      // HP PA state for later stages; RX-only here
+  config.power = cfg.txPower;
   // MeshCore preambleLengthForSF: SF<=8 -> 32, else 16
   // (matters now that SF9/10/11 presets are selectable).
   config.preambleLength = cfg.sf <= 8 ? 32 : 16;
@@ -1423,7 +1439,7 @@ static bool beginRadio(LR1121 &radio, const SideConfig &cfg, const char *name)
     Serial.println(state);
     return false;
   }
-  state = radio.setOutputPower(22, true); // force high-power PA
+  state = radio.setOutputPower(cfg.txPower, true); // force HP PA
   if (state != RADIOLIB_ERR_NONE) {
     Serial.print(F("setOutputPower FAILED, code "));
     Serial.println(state);
@@ -2199,7 +2215,8 @@ static void handleJson()
   j += "\"settings\":{\"locked\":" +
        String(settingsAuthed() ? "false" : "true") + ",\"name\":\"" +
        jsonEscape(stationName) + "\",\"prof1\":" + String(profIdx[0]) +
-       ",\"prof2\":" + String(profIdx[1]) + ",\"profiles\":[";
+       ",\"prof2\":" + String(profIdx[1]) + ",\"t1\":" + String(txPwr[0]) +
+       ",\"t2\":" + String(txPwr[1]) + ",\"profiles\":[";
   for (int i = 0; i < kNumProfiles; i++) {
     if (i)
       j += ",";
@@ -2299,10 +2316,17 @@ static void handleSettings()
   }
   int p1 = webServer.arg("prof1").toInt();
   int p2 = webServer.arg("prof2").toInt();
+  int t1 = webServer.hasArg("t1") ? webServer.arg("t1").toInt() : txPwr[0];
+  int t2 = webServer.hasArg("t2") ? webServer.arg("t2").toInt() : txPwr[1];
   if (p1 < 0 || p1 >= kNumProfiles || p2 < 0 || p2 >= kNumProfiles ||
       p1 == p2) {
     webServer.send(400, "application/json",
                    "{\"error\":\"profiles must differ\"}");
+    return;
+  }
+  if (t1 < -9 || t1 > 22 || t2 < -9 || t2 > 22) {
+    webServer.send(400, "application/json",
+                   "{\"error\":\"TX power -9..22 dBm.\"}");
     return;
   }
   String nm = webServer.arg("name");
@@ -2328,6 +2352,8 @@ static void handleSettings()
   stationName = nm;
   profIdx[0] = p1;
   profIdx[1] = p2;
+  txPwr[0] = t1;
+  txPwr[1] = t2;
   rebuildSideCfg();
   saveSettings();
   webServer.send(200, "application/json", "{\"ok\":true}");
@@ -3501,13 +3527,13 @@ footer a{color:var(--cyan)}
 </section>
 <section class="card termcard">
 <div class="cardhead"><h2><span class="dot"></span>Live Traffic</h2><span class="freq" style="font-size:.78rem;letter-spacing:.16em">ADVERTS + PUBLIC CHANNEL, DECODED</span><button id="chimbtn" class="btn ghost" style="padding:5px 12px;font-size:.78rem">CHIME: OFF</button></div>
-<div id="term"><div id="tlines"></div><div class="line"><span style="color:#2E9E57">multipassmc@tlora-dual:~$</span> <span class="cursor"></span></div></div>
+<div id="term"><div id="tlines" class="line"></div><div class="line"><span style="color:#2E9E57">multipassmc@tlora-dual:~$</span> <span class="cursor"></span></div></div>
 <div id="termgrip" title="Drag to resize the terminal"><span></span></div>
 </section>
 <section class="card">
 <div class="cardhead"><h2>Messaging</h2><span class="freq" id="msgAs" style="font-size:.78rem;letter-spacing:.16em">BROADCAST &middot; PUBLIC CHANNEL</span></div>
 <div id="msglock">
-<p class="ex">Sending messages needs the settings code &mdash; unlock in the Settings card below (same code; one unlock covers both cards).</p>
+<p class="ex">Unlock in Settings below to send.</p>
 </div>
 <div id="msgview" style="display:none">
 <div style="display:flex;gap:10px;align-items:center">
@@ -3518,13 +3544,13 @@ footer a{color:var(--cyan)}
 <button id="advbtn" class="btn ghost">Send advert now</button>
 <span id="msgstatus" class="ex"></span>
 </div>
-<p class="ex" style="margin-top:10px">A Public channel broadcast from the station itself, encrypted with MeshCore's published public-channel key, sent on both radio profiles at once. The station's signed advert also goes out hourly &mdash; or any time with the advert button. Max 130 characters; your message also appears in the terminal above.</p>
+<p class="ex" style="margin-top:10px">Public channel broadcast on both profiles. Signed advert hourly, or via the button. Max 130 characters.</p>
 </div>
 </section>
 <section class="card termcard">
 <div class="cardhead"><h2>Settings</h2><span class="freq" id="lockstate" style="font-size:.78rem;letter-spacing:.16em">LOCKED</span></div>
 <div id="lockview">
-<p class="ex" style="margin-bottom:12px">The stats above are open on the LAN. Changing a radio's profile, the station name or the forwarding switch needs the settings code.</p>
+<p class="ex" style="margin-bottom:12px">Stats open on the LAN; changes need the settings code.</p>
 <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
 <input id="pin" type="password" inputmode="numeric" autocomplete="off" maxlength="4" placeholder="&bull;&bull;&bull;&bull;" class="pinbox">
 <button id="unlockbtn" class="btn">Unlock settings</button>
@@ -3536,21 +3562,21 @@ footer a{color:var(--cyan)}
 <div class="idrow" style="grid-template-columns:1fr">
 <div><label class="flab">Station name</label><input id="lname" type="text" maxlength="39" class="pinbox msgin"></div>
 </div>
-<p class="ex" style="margin:0 0 14px">The name other nodes see for this station. It signs an advert on both profiles ~30 s after NTP sync and hourly, and prefixes its Public channel messages. Saved with the button below (stores + reboots).</p>
+<p class="ex" style="margin:0 0 14px">Name other nodes see; used in adverts and Public messages. Saved below (stores + reboots).</p>
 <div class="setgrid">
 <div class="setside">
 <h3 id="settitle1">Radio 1</h3>
 <label class="flab">Profile (community)</label>
 <select id="sel1"></select>
 <p class="ex" id="pd1" style="margin-top:6px"></p>
-<p class="ex" style="margin-top:6px">TX power is 22 dBm on every profile &mdash; this board's antenna path is wired to the high-power PA only.</p>
+<label class="flab">TX power (gain)</label><div class="knobwrap"><div class="knob" id="knob1"><div class="knobpointer"></div><div class="knobcap"></div></div><div><div class="knobval" id="kv1">22 dBm</div><div class="kbtns"><button class="sbtn" id="kminus1">&minus;</button><button class="sbtn" id="kplus1">+</button></div><p class="ex" style="margin-top:6px">&minus;9 to +22 dBm (11 on adapter power).</p></div></div>
 </div>
 <div class="setside">
 <h3 id="settitle2">Radio 2</h3>
 <label class="flab">Profile (community)</label>
 <select id="sel2"></select>
 <p class="ex" id="pd2" style="margin-top:6px"></p>
-<p class="ex" style="margin-top:6px">Pick the community whose air your second radio should join &mdash; the bridge carries flood traffic between the two profiles.</p>
+<label class="flab">TX power (gain)</label><div class="knobwrap"><div class="knob" id="knob2"><div class="knobpointer"></div><div class="knobcap"></div></div><div><div class="knobval" id="kv2">22 dBm</div><div class="kbtns"><button class="sbtn" id="kminus2">&minus;</button><button class="sbtn" id="kplus2">+</button></div><p class="ex" style="margin-top:6px">&minus;9 to +22 dBm.</p></div></div>
 </div>
 </div>
 <div style="margin-top:18px;display:flex;gap:10px;align-items:center;flex-wrap:wrap">
@@ -3560,12 +3586,12 @@ footer a{color:var(--cyan)}
 <button id="lockbtn" class="btn ghost">Lock</button>
 <span id="savemsg" class="ex"></span>
 </div>
-<p class="ex" style="margin-top:10px">Saving stores everything to NVS and reboots the station with the new radio settings. The same profile on both radios is refused.</p>
+<p class="ex" style="margin-top:10px">Saves to NVS and reboots. Same profile on both radios is refused.</p>
 </div>
 </section>
 <section class="card termcard">
 <div class="cardhead"><h2>Firmware Update</h2><span class="freq" style="font-size:.78rem;letter-spacing:.16em">OVER-THE-AIR</span></div>
-<div id="uplock"><p class="ex">Unlock Settings above to update the firmware. An update writes the idle app slot and reboots the station; WiFi, MQTT and radio settings all survive. Use the app-only file (the one ending in -app.bin) from the release page &mdash; not the factory image.</p></div>
+<div id="uplock"><p class="ex">Unlock Settings to update. Writes the idle slot and reboots; settings survive. Use the -app.bin file, not the factory image.</p></div>
 <div id="upview" style="display:none">
 <p class="ex" style="margin-bottom:10px">Running: <b id="upinfo">&mdash;</b></p>
 <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
@@ -3574,7 +3600,7 @@ footer a{color:var(--cyan)}
 <span id="upmsg" class="ex"></span>
 </div>
 <div class="bar" style="margin-top:12px;display:none" id="upbarwrap"><i id="upbar"></i></div>
-<p class="ex" style="margin-top:10px">The image is verified before the boot slot switches &mdash; a bad or interrupted upload leaves the running firmware untouched. The serial cable remains the recovery path.</p>
+<p class="ex" style="margin-top:10px">Verified before switching; a bad upload changes nothing. Serial is the recovery path.</p>
 <div style="margin-top:8px;display:flex;gap:10px;align-items:center;flex-wrap:wrap" id="revrow">
 <button id="revbtn" class="btn ghost">Revert to the other slot</button>
 <span id="revmsg" class="ex"></span>
@@ -3585,14 +3611,14 @@ footer a{color:var(--cyan)}
 <button id="swbtn" class="btn lime">Switch</button>
 <span id="swmsg" class="ex"></span>
 </div>
-<p class="ex" style="margin-top:10px">The other firmware lives in the other app slot on this board, so switching needs no internet, no NAS and no files at hand. Marketplace downloads install straight into that slot; if an update overwrites it, just download the toy again. Manual route: <a href="/flash" style="color:var(--cyan)">flash an app image directly</a> (unlock first).</p>
+<p class="ex" style="margin-top:10px">Other firmware: other slot, no internet needed. Marketplace installs there. Manual: <a href="/flash" style="color:var(--cyan)">flash directly</a> (unlock first).</p>
 </div>
 </div>
 </section>
 </div>
 <section class="card">
 <div class="cardhead"><h2>Marketplace</h2><span class="freq" style="font-size:.78rem;letter-spacing:.16em">MESHTOYS</span></div>
-<div id="mplock"><p class="ex">Unlock Settings above to browse the MeshToys catalog. Downloads are verified (size, SHA-256, identity marker, image structure) and written straight into the idle app slot; Switch boots it.</p></div>
+<div id="mplock"><p class="ex">Unlock Settings to browse MeshToys. Verified downloads go to the idle slot; Switch boots it.</p></div>
 <div id="mpview" style="display:none">
 <p class="ex" id="mpinfo">Catalog not loaded yet.</p>
 <div id="mptoys"></div>
@@ -3605,6 +3631,17 @@ footer a{color:var(--cyan)}
 <script>
 var upBase=0, upSec=0, lastJson=null, chimeOn=localStorage.getItem("chime")==="1", lastLogText="";
 function $(i){return document.getElementById(i)}
+var knobVal={1:22,2:22};
+function knobDraw(n){var v=knobVal[n];$("knob"+n).style.setProperty("--ang",(-135+(v+9)/31*270)+"deg");$("kv"+n).textContent=v+" dBm";}
+function knobSet(n,v){knobVal[n]=Math.max(-9,Math.min(22,Math.round(v)));knobDraw(n);}
+function knobWire(n){var el=$("knob"+n),dragY=null,dragV=0;
+el.addEventListener("pointerdown",function(e){dragY=e.clientY;dragV=knobVal[n];el.setPointerCapture(e.pointerId);});
+el.addEventListener("pointermove",function(e){if(dragY!==null)knobSet(n,dragV+(dragY-e.clientY)/3);});
+el.addEventListener("pointerup",function(){dragY=null;});
+el.addEventListener("wheel",function(e){e.preventDefault();knobSet(n,knobVal[n]+(e.deltaY<0?1:-1));},{passive:false});
+$("kminus"+n).onclick=function(){knobSet(n,knobVal[n]-1);};
+$("kplus"+n).onclick=function(){knobSet(n,knobVal[n]+1);};}
+knobWire(1);knobWire(2);
 function fmtUp(s){var d=Math.floor(s/86400),h=Math.floor(s%86400/3600),m=Math.floor(s%3600/60),x=s%60;return d+"d "+("0"+h).slice(-2)+":"+("0"+m).slice(-2)+":"+("0"+x).slice(-2)}
 setInterval(function(){ if(upBase){ upSec++; $("upV").textContent=fmtUp(upBase+upSec);} },1000);
 function beep(){ try{ var ctx=beep.ctx||(beep.ctx=new (window.AudioContext||window.webkitAudioContext)());
@@ -3644,6 +3681,7 @@ function applySettings(j){
     if(!sel1.options.length){
       j.settings.profiles.forEach(function(pr,i){ sel1.add(new Option(pr.name,i)); sel2.add(new Option(pr.name,i)); });
       sel1.value=j.settings.prof1; sel2.value=j.settings.prof2;
+      knobSet(1,j.settings.t1); knobSet(2,j.settings.t2);
     }
     var note=function(){ var f=function(sel,el){ var pr=j.settings.profiles[sel.value]; $(el).textContent=pr.note+" \u00B7 "+pr.freq.toFixed(3)+" MHz \u00B7 BW "+pr.bw+" \u00B7 SF"+pr.sf+" \u00B7 CR 4/"+pr.cr+(pr.hash?" \u00B7 "+pr.hash+"B path hash":""); }; f(sel1,"pd1"); f(sel2,"pd2"); };
     sel1.onchange=note; sel2.onchange=note; note();
@@ -3732,7 +3770,7 @@ $("fwdBtn").onclick=function(){
   if(!lastJson) return; mpPost("/fwd",{state:lastJson.forwarding?"off":"on"}).then(function(){ poll(); });
 };
 $("savebtn").onclick=function(){
-  mpPost("/settings",{name:$("lname").value,prof1:$("sel1").value,prof2:$("sel2").value,newpin:$("newpin").value}).then(function(j){
+  mpPost("/settings",{name:$("lname").value,prof1:$("sel1").value,prof2:$("sel2").value,t1:knobVal[1],t2:knobVal[2],newpin:$("newpin").value}).then(function(j){
     $("savemsg").textContent=j.ok?"Saved \u2014 rebooting into the new profiles\u2026":(j.error||"save failed");
   }).catch(function(){ $("savemsg").textContent="Saved \u2014 rebooting\u2026"; });
 };
