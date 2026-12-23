@@ -28,14 +28,27 @@
   type-byte || payload, first 8 bytes — the network dedup key),
   RSSI and SNR.
 
+  Rev 0.9.1: full MeshCore community radio-preset list
+  (api.meshcore.nz config, 2026-12-22) appended after the
+  original six profiles; originated packets now use each
+  side's preset path-hash size when the preset specifies one.
+
+  Rev 0.9.2: Wi-Fi provisioning two ways — Improv Wi-Fi over
+  serial (improv-wifi.com/serial: send settings, current
+  state, device info, scan) sharing UART0 with the existing
+  single-char commands, and a scan-and-pick list in the 'w'
+  prompt. Both save through the same NVS + meshtoy escrow
+  path as the old typed-SSID 'w' flow.
+
   Radio parameters, verified 2026-12-05 from Chad's MeshCore
   source tree (~/workspace/lora/MeshCore):
     Side A "Canada"      : 910.525 MHz, BW 62.5 kHz, SF7, CR 4/5
     Side B "Private Fast": 918.0 MHz,   BW 250 kHz,  SF7, CR 4/5
   Both sides: sync word 0x12 (RADIOLIB_LR11X0_LORA_SYNC_WORD_
   PRIVATE — MeshCore never overrides the private default;
-  CustomLR1121.h), preamble 32 (preambleLengthForSF: SF<=8 -> 32;
-  RadioLibWrappers.h), explicit header + CRC (RadioLib defaults,
+  CustomLR1121.h), preamble per preambleLengthForSF
+  (SF<=8 -> 32, else 16; RadioLibWrappers.h), explicit
+  header + CRC (RadioLib defaults,
   same as the stock MeshCore wrappers).
 
   Wire format (Packet.cpp readFrom):
@@ -63,7 +76,10 @@
     b  listen on both radios (default)
     s  print counters now
     c  clear the seen-table (next sighting is NEW again)
+    w  Wi-Fi setup: scan, then pick by number or type an SSID
+    m  MQTT setup
     h  print this help
+  Improv Wi-Fi provisioning packets are accepted on the same port.
 
   Flash like the other bench sketches: hold BOOT, power up,
   upload, power-cycle without BOOT. Antennas on before power.
@@ -87,7 +103,7 @@
 #include <SHA256.h>
 #include <AES.h>
 
-#define FW_REV "0.9.0"
+#define FW_REV "0.9.2"
 
 // ---- Pins ---------------------------------------------------------------
 #define LORA_SCK 25
@@ -119,13 +135,22 @@ struct SideConfig {
   float bwKhz;
   uint8_t sf;
   uint8_t cr; // coding rate denominator: 5 => 4/5
+  uint8_t hashBytes; // preset path-hash size, 0 = unspecified
 };
 
 // Community profile table (SPEC.md §4 — the "province
-// switcher"). Radio params only: path-hash size rides in each
-// packet, and region scopes are a transport-code feature, so
-// communities that share the Canada air params differ here
-// only by name/note. TX power is 22 dBm on every profile.
+// switcher"). Indices 0-5 are the original profiles and MUST
+// stay put (NVS prof1/prof2 store them); rev 0.9.1 appends
+// the MeshCore community presets from api.meshcore.nz
+// (2026-12-22) after them, in API order, Canada excepted
+// (already index 0). hashBytes is the preset's path-hash
+// size (0 = preset does not specify one); it steers only
+// packets the station originates — repeats/bridges keep the
+// hash size of the packet being relayed. Region scopes are
+// a transport-code feature. TX power is 22 dBm on every
+// profile, including the 433/868 MHz presets: the LR1121
+// tunes there but this board's antenna/PA path is built for
+// 915 MHz, and band legality is the operator's call.
 struct Profile {
   const char *name;
   const char *tag;
@@ -133,15 +158,42 @@ struct Profile {
   float bwKhz;
   uint8_t sf;
   uint8_t cr;
+  uint8_t hashBytes; // 0 = unspecified
   const char *note;
 };
 static const Profile kProfiles[] = {
-    {"Canada", "CA", 910.525f, 62.5f, 7, 5, "USA/Canada preset"},
-    {"Manitoba", "MB", 910.525f, 62.5f, 7, 5, "Canada air params"},
-    {"Edmonton", "ED", 910.525f, 62.5f, 7, 5, "Canada air params"},
-    {"NEO CR8", "NEO", 910.525f, 62.5f, 7, 8, "Canada freq, CR 4/8"},
-    {"SCARCS", "SC", 909.0f, 62.5f, 7, 5, "Southern Alberta freq"},
-    {"Private Fast", "PF", 918.0f, 250.0f, 7, 5, "Chad's own nodes"},
+    {"Canada", "CA", 910.525f, 62.5f, 7, 5, 3, "Community preset"},
+    {"Manitoba", "MB", 910.525f, 62.5f, 7, 5, 3, "Canada air params"},
+    {"Edmonton", "ED", 910.525f, 62.5f, 7, 5, 3, "Canada air params"},
+    {"NEO CR8", "NEO", 910.525f, 62.5f, 7, 8, 0, "Canada freq, CR 4/8"},
+    {"SCARCS", "SC", 909.0f, 62.5f, 7, 5, 0, "Southern Alberta freq"},
+    {"Private Fast", "PF", 918.0f, 250.0f, 7, 5, 0, "Chad's own nodes"},
+    {"Australia", "AU", 915.800f, 250.0f, 10, 5, 2, "Community preset"},
+    {"Australia (Narrow)", "AUN", 916.575f, 62.5f, 7, 7, 2, "Community preset"},
+    {"Australia (Mid)", "AUM", 915.075f, 125.0f, 9, 5, 2, "Community preset"},
+    {"Australia: SA, WA", "AUSW", 923.125f, 62.5f, 8, 8, 2, "Community preset"},
+    {"Australia: QLD", "AUQ", 923.125f, 62.5f, 8, 5, 2, "Community preset"},
+    {"Brazil", "BR", 923.125f, 62.5f, 8, 8, 0, "Community preset"},
+    {"Costa Rica", "CRI", 910.525f, 125.0f, 11, 5, 0, "Community preset"},
+    {"EU/UK (Narrow)", "EUN", 869.618f, 62.5f, 8, 8, 0, "Community preset - check band/antenna"},
+    {"EU/UK (Deprecated)", "EUD", 869.525f, 250.0f, 11, 5, 0, "Community preset - check band/antenna"},
+    {"Czech Republic (Narrow)", "CZN", 869.432f, 62.5f, 7, 5, 2, "Community preset - check band/antenna"},
+    {"EU 433MHz (Long Range)", "EU4L", 433.650f, 250.0f, 11, 5, 0, "Community preset - check band/antenna"},
+    {"EU 433MHz (Narrow)", "EU4N", 433.650f, 62.5f, 8, 8, 0, "Community preset - check band/antenna"},
+    {"Hungary", "HU", 869.618f, 62.5f, 7, 5, 2, "Community preset - check band/antenna"},
+    {"Netherlands", "NL", 869.618f, 62.5f, 7, 5, 0, "Community preset - check band/antenna"},
+    {"Netherlands (Limburg)", "NLL", 869.618f, 62.5f, 8, 8, 2, "Community preset - check band/antenna"},
+    {"New Zealand (Narrow)", "NZN", 917.375f, 62.5f, 7, 5, 2, "Community preset"},
+    {"New Zealand (Gisborne)", "NZG", 917.375f, 250.0f, 11, 5, 1, "Community preset"},
+    {"Portugal 433", "PT4", 433.375f, 62.5f, 9, 6, 2, "Community preset - check band/antenna"},
+    {"Portugal 868", "PT8", 869.618f, 62.5f, 7, 6, 2, "Community preset - check band/antenna"},
+    {"Slovakia", "SK", 869.618f, 62.5f, 7, 5, 2, "Community preset - check band/antenna"},
+    {"Switzerland", "CH", 869.618f, 62.5f, 8, 8, 0, "Community preset - check band/antenna"},
+    {"Thailand", "TH", 921.000f, 62.5f, 7, 5, 0, "Community preset"},
+    {"USA", "US", 910.525f, 62.5f, 7, 5, 0, "Community preset"},
+    {"USA - Southern California", "SoCa", 927.875f, 62.5f, 7, 5, 3, "Community preset"},
+    {"Vietnam (Narrow)", "VNN", 920.250f, 62.5f, 8, 5, 0, "Community preset"},
+    {"Vietnam (Deprecated)", "VND", 920.250f, 250.0f, 11, 5, 0, "Community preset"},
 };
 static const int kNumProfiles = sizeof(kProfiles) / sizeof(kProfiles[0]);
 static int profIdx[2] = {0, 5}; // Canada / Private Fast
@@ -156,6 +208,7 @@ static void rebuildSideCfg()
     sideCfg[i].bwKhz = pr.bwKhz;
     sideCfg[i].sf = pr.sf;
     sideCfg[i].cr = pr.cr;
+    sideCfg[i].hashBytes = pr.hashBytes;
   }
 }
 
@@ -720,6 +773,347 @@ static void printStats()
   Serial.println(c1.txDefer + c2.txDefer);
 }
 
+// ---- Wi-Fi scan (shared: 'w' pick list + Improv scan RPC) ------------------
+// One deduped, strongest-first list, capped at 15. Blocking scan
+// (~seconds); both callers are user/client-initiated provisioning.
+struct ScanEnt {
+  char ssid[33];
+  int16_t rssi;
+  bool auth;
+};
+static ScanEnt scanList[15];
+static uint8_t scanCount = 0;
+
+static void collectScan()
+{
+  scanCount = 0;
+  int n = WiFi.scanNetworks(); // enables STA itself if Wi-Fi was off
+  for (int i = 0; i < n; i++) {
+    String s = WiFi.SSID(i);
+    if (!s.length())
+      continue; // hidden network: nothing to pick or report
+    int16_t rssi = (int16_t)WiFi.RSSI(i);
+    bool auth = WiFi.encryptionType(i) != WIFI_AUTH_OPEN;
+    int dup = -1;
+    for (int j = 0; j < scanCount; j++)
+      if (strcmp(scanList[j].ssid, s.c_str()) == 0) {
+        dup = j;
+        break;
+      }
+    if (dup >= 0) { // same SSID again: keep the strongest hearing
+      if (rssi <= scanList[dup].rssi)
+        continue;
+      scanList[dup].rssi = rssi;
+      scanList[dup].auth = auth;
+      while (dup > 0 && scanList[dup].rssi > scanList[dup - 1].rssi) {
+        ScanEnt t = scanList[dup];
+        scanList[dup] = scanList[dup - 1];
+        scanList[--dup] = t;
+      }
+      continue;
+    }
+    int pos = 0;
+    while (pos < scanCount && scanList[pos].rssi >= rssi)
+      pos++;
+    if (pos >= 15)
+      continue;
+    for (int j = (scanCount < 15 ? scanCount : 14); j > pos; j--)
+      scanList[j] = scanList[j - 1];
+    strncpy(scanList[pos].ssid, s.c_str(), 32);
+    scanList[pos].ssid[32] = 0;
+    scanList[pos].rssi = rssi;
+    scanList[pos].auth = auth;
+    if (scanCount < 15)
+      scanCount++;
+  }
+  WiFi.scanDelete();
+}
+
+// ---- Improv Wi-Fi over serial (rev 0.9.2) ----------------------------------
+// improv-wifi.com/serial, hand-rolled. Packet: "IMPROV" + version 1 +
+// type + length + data + checksum (sum of all preceding bytes & 0xFF).
+// Types: 0x01 state / 0x02 error (device->client), 0x03 RPC command
+// (client->device), 0x04 RPC result. RPCs: 0x01 send Wi-Fi settings,
+// 0x02 request current state, 0x03 device info, 0x04 scan networks.
+// Anything else (incl. the newer hostname/device-name/network-state
+// RPCs) gets error 0x02 unknown-command, which the spec allows.
+//
+// The parser shares UART0 with the single-char commands and the 'w'/'m'
+// line prompts: bytes that are not part of an Improv packet are passed
+// through to serialChar() unchanged. A typed SSID/password containing
+// "IMPROV" survives because the byte after the header in typed text is
+// printable (or CR/LF), never the 0x01 version byte, so the buffered
+// header is flushed to the prompt; a partial header typed slowly is
+// flushed after a 1 s gap. Once a binary packet is under way its bytes
+// are never flushed to the command handler (credentials in particular
+// are never echoed to the log or fed to prompts). A framed but invalid
+// packet (bad version/type, oversize, bad checksum, stall) is consumed
+// to its checksum byte where possible, then answered with error 0x01.
+static void serialChar(char ch); // defined with the prompt handlers below
+static const char kImprovHdr[] = "IMPROV";
+static bool improvPending = false;   // settings received, connecting
+static bool improvSawDown = false;   // link seen down since settings
+static uint32_t improvDeadlineMs = 0;
+
+static void improvSend(uint8_t type, const uint8_t *data, uint8_t len)
+{
+  uint8_t hdr[9];
+  memcpy(hdr, kImprovHdr, 6);
+  hdr[6] = 0x01;
+  hdr[7] = type;
+  hdr[8] = len;
+  uint8_t sum = 0;
+  for (int i = 0; i < 9; i++)
+    sum += hdr[i];
+  for (int i = 0; i < len; i++)
+    sum += data[i];
+  Serial.write(hdr, 9);
+  if (len)
+    Serial.write(data, len);
+  Serial.write(sum);
+}
+static void improvSendState(uint8_t s) { improvSend(0x01, &s, 1); }
+static void improvSendError(uint8_t e) { improvSend(0x02, &e, 1); }
+static uint8_t improvState()
+{
+  if (improvPending)
+    return 0x03; // provisioning
+  return WiFi.status() == WL_CONNECTED ? 0x04 : 0x02; // provisioned / ready
+}
+
+// RPC result: command, data length, then length-prefixed strings.
+static void improvSendResult(uint8_t cmd, const char *const *strs,
+                             uint8_t count)
+{
+  uint8_t buf[176];
+  uint8_t pos = 0;
+  buf[pos++] = cmd;
+  pos++; // data-length placeholder, filled below
+  for (int i = 0; i < count; i++) {
+    size_t l = strlen(strs[i]);
+    if (l > 60)
+      l = 60;
+    buf[pos++] = (uint8_t)l;
+    memcpy(buf + pos, strs[i], l);
+    pos += (uint8_t)l;
+  }
+  buf[1] = pos - 2;
+  improvSend(0x04, buf, pos);
+}
+
+static void improvSendUrlResult()
+{
+  char url[32];
+  IPAddress ip = WiFi.localIP();
+  snprintf(url, sizeof(url), "http://%u.%u.%u.%u/", ip[0], ip[1], ip[2],
+           ip[3]);
+  const char *s[] = {url};
+  improvSendResult(0x01, s, 1);
+}
+
+static void improvRpc(const uint8_t *d, uint8_t len)
+{
+  improvSendError(0x00); // spec: clear the error state on any RPC
+  if (len < 2 || d[1] != len - 2) {
+    improvSendError(0x01); // invalid RPC packet
+    return;
+  }
+  const uint8_t *a = d + 2;
+  uint8_t alen = len - 2;
+  switch (d[0]) {
+    case 0x01: { // send Wi-Fi settings: ssid_len, ssid, pass_len, pass
+      if (alen < 2 || a[0] == 0 || a[0] > 32 || alen < 1 + a[0] + 1 ||
+          a[1 + a[0]] > 64 || alen != 1 + a[0] + 1 + a[1 + a[0]]) {
+        improvSendError(0x01);
+        return;
+      }
+      char ssid[33], pass[65];
+      memcpy(ssid, a + 1, a[0]);
+      ssid[a[0]] = 0;
+      memcpy(pass, a + 2 + a[0], a[1 + a[0]]);
+      pass[a[1 + a[0]]] = 0;
+      // Same save path as the 'w' prompt: own NVS + meshtoy escrow,
+      // saved up front (a failed attempt leaves them saved, as 'w'
+      // does, and the normal 20 s Wi-Fi retry keeps trying them).
+      wifiSsid = ssid;
+      wifiPass = pass;
+      saveSettings();
+      escrowWrite(wifiSsid, wifiPass);
+      improvPending = true;
+      improvSawDown = false;
+      improvDeadlineMs = millis() + 15000;
+      improvSendState(0x03); // provisioning, before touching the link
+      Serial.println(F("improv: Wi-Fi settings received, connecting"));
+      WiFi.disconnect();
+      wifiUp = false;
+      lastWifiTryMs = millis() - 21000; // wifiService retries at once
+      return;
+    }
+    case 0x02: { // request current state
+      uint8_t st = improvState();
+      improvSendState(st);
+      if (st == 0x04)
+        improvSendUrlResult(); // as after a successful provisioning
+      return;
+    }
+    case 0x03: { // device info; name must match the flasher manifest
+      const char *s[] = {"Multipass Relay Station (MeshCore)", FW_REV,
+                         "ESP32-PICO-D4",
+                         stationName.length()
+                             ? stationName.c_str()
+                             : "Multipass Relay Station (MeshCore)"};
+      improvSendResult(0x03, s, 4);
+      return;
+    }
+    case 0x04: { // scan: one result per network, then a 0-string one
+      collectScan();
+      for (int i = 0; i < scanCount; i++) {
+        char rssi[8];
+        snprintf(rssi, sizeof(rssi), "%d", scanList[i].rssi);
+        const char *s[] = {scanList[i].ssid, rssi,
+                           scanList[i].auth ? "YES" : "NO"};
+        improvSendResult(0x04, s, 3);
+      }
+      improvSendResult(0x04, nullptr, 0);
+      return;
+    }
+    default:
+      improvSendError(0x02); // unknown RPC command
+      return;
+  }
+}
+
+// Parser states: 0 header match, 1 version, 2 type, 3 length,
+// 4 data, 5 checksum, 6 discard-to-checksum (framed but invalid).
+static uint8_t impState = 0, impMatch = 0, impLen = 0, impSum = 0;
+static uint16_t impPos = 0;
+static bool impBad = false;
+static uint8_t impBuf[128];
+static uint32_t impLastMs = 0;
+
+static void impReset()
+{
+  impState = 0;
+  impMatch = 0;
+  impPos = 0;
+  impBad = false;
+}
+
+static void improvFeed(uint8_t b)
+{
+  impLastMs = millis();
+  switch (impState) {
+    case 0:
+      if (b == (uint8_t)kImprovHdr[impMatch]) {
+        if (impMatch == 0)
+          impSum = 0;
+        impSum += b;
+        if (++impMatch == 6)
+          impState = 1;
+        return;
+      }
+      if (impMatch == 0) {
+        serialChar((char)b);
+        return;
+      }
+      { // typed text that merely starts like the header: hand the
+        // buffered prefix to the normal handler, re-scan this byte
+        uint8_t m = impMatch;
+        impReset();
+        for (int i = 0; i < m; i++)
+          serialChar(kImprovHdr[i]);
+        improvFeed(b);
+      }
+      return;
+    case 1: // version
+      if (b == 0x01) {
+        impSum += b;
+        impState = 2;
+      } else if ((b >= 0x20 && b < 0x7f) || b == '\r' || b == '\n') {
+        impReset(); // typed "IMPROV..." in a prompt line
+        for (int i = 0; i < 6; i++)
+          serialChar(kImprovHdr[i]);
+        serialChar((char)b);
+      } else {
+        impBad = true; // binary, wrong version: consume the frame
+        impState = 2;
+      }
+      return;
+    case 2: // type: only RPC command (0x03) comes from a client
+      if (!impBad && b == 0x03)
+        impSum += b;
+      else
+        impBad = true;
+      impState = 3;
+      return;
+    case 3: // length
+      impLen = b;
+      impPos = 0;
+      if (impBad || b > sizeof(impBuf)) {
+        impState = 6;
+      } else {
+        impSum += b;
+        impState = b ? 4 : 5;
+      }
+      return;
+    case 4:
+      impBuf[impPos++] = b;
+      impSum += b;
+      if (impPos >= impLen)
+        impState = 5;
+      return;
+    case 5: {
+      uint8_t sum = impSum, len = impLen;
+      impReset();
+      if (b == sum)
+        improvRpc(impBuf, len);
+      else
+        improvSendError(0x01);
+      return;
+    }
+    default: // 6: swallow data + checksum, then report invalid
+      if (++impPos > impLen) {
+        impReset();
+        improvSendError(0x01);
+      }
+      return;
+  }
+}
+
+static void improvService()
+{
+  // A stalled partial header is typed text (flush it to the prompt);
+  // a stalled binary packet is dropped with an invalid-RPC error.
+  if ((impState || impMatch) && millis() - impLastMs > 1000) {
+    uint8_t st = impState, m = impMatch;
+    impReset();
+    if (st == 0) {
+      for (int i = 0; i < m; i++)
+        serialChar(kImprovHdr[i]);
+    } else if (st == 1) {
+      for (int i = 0; i < 6; i++)
+        serialChar(kImprovHdr[i]);
+    } else {
+      improvSendError(0x01);
+    }
+  }
+  if (!improvPending)
+    return;
+  if (WiFi.status() != WL_CONNECTED)
+    improvSawDown = true; // don't credit the previous link's success
+  if (improvSawDown && WiFi.status() == WL_CONNECTED &&
+      (uint32_t)WiFi.localIP() != 0) {
+    improvPending = false;
+    improvSendState(0x04); // provisioned
+    improvSendUrlResult();
+  } else if ((int32_t)(millis() - improvDeadlineMs) >= 0) {
+    improvPending = false;
+    improvSendError(0x03); // unable to connect
+    improvSendState(0x02); // ready to accept new credentials
+    Serial.println(F("improv: could not connect"));
+  }
+}
+
 // ---- WiFi + web server lifecycle -------------------------------------------
 static void mqttService(); // defined with the MQTT block below
 static WebServer webServer(80);
@@ -757,6 +1151,8 @@ static void wifiService()
         webStarted = true;
       }
       escrowMirrorOnce();
+      if (!improvPending) // improvService sends state+URL itself
+        improvSendState(0x04); // provisioned, for any listening client
     }
     if (!timeValid && time(nullptr) > 1700000000) {
       timeValid = true;
@@ -779,35 +1175,69 @@ static void wifiService()
 
 // ---- Serial line prompts (WiFi 'w', MQTT 'm') -------------------------------
 // Same interaction as the Meshtastic station: line steps do
-// not echo; password steps echo '*'. Enter is CR.
-static uint8_t wifiPrompt = 0; // 1 = SSID, 2 = password
+// not echo; password steps echo '*'. A line ends on LF or CR
+// (miniterm's CRLF default sends both; the LF after a CR is
+// swallowed, so neither LF-only nor CR-only terminals need the
+// other). Press 'w'/'m' alone, without Enter, to start a prompt.
+static uint8_t wifiPrompt = 0; // 1 = pick/SSID, 2 = password
 static uint8_t mqttPrompt = 0; // 1 host, 2 port, 3 user, 4 pass
 static String promptLine;
 static String npSsid, npHost, npUser;
 static uint16_t npPort = 1883;
+static bool promptSwallowLf = false; // LF half of a CRLF Enter
+
+static void wifiPromptPickPrompt()
+{
+  if (scanCount)
+    Serial.print(F("Number, SSID, or blank to cancel: "));
+  else
+    Serial.print(F("SSID (blank to cancel): "));
+}
 
 static void wifiPromptStart()
 {
+  improvPending = false; // a manual setup supersedes an Improv attempt
   wifiPrompt = 1;
   promptLine = "";
-  Serial.print(F("\nSSID: "));
+  promptSwallowLf = false;
+  Serial.println(F("\nScanning Wi-Fi networks..."));
+  collectScan();
+  if (scanCount) {
+    for (int i = 0; i < scanCount; i++)
+      Serial.printf(" %2d) %s  %d dBm%s\n", i + 1, scanList[i].ssid,
+                    scanList[i].rssi, scanList[i].auth ? " *" : "");
+    Serial.println(F("(* = password required)"));
+  } else {
+    Serial.println(F("No networks found."));
+  }
+  wifiPromptPickPrompt();
 }
 static void mqttPromptStart()
 {
   mqttPrompt = 1;
   promptLine = "";
+  promptSwallowLf = false;
   Serial.print(F("\nBroker host/IP: "));
 }
 
-// returns true when the char completed a line
+// returns true when the char completed a line (LF or CR; the LF
+// of a CRLF pair is swallowed so it cannot complete the next line)
 static bool promptLineChar(char ch, bool star)
 {
-  if (ch == '\n')
-    return false;
-  if (ch == '\r') {
+  if (ch == '\n') {
+    if (promptSwallowLf) {
+      promptSwallowLf = false;
+      return false;
+    }
     Serial.println();
     return true;
   }
+  if (ch == '\r') {
+    promptSwallowLf = true;
+    Serial.println();
+    return true;
+  }
+  promptSwallowLf = false;
   if (ch == 0x08 || ch == 0x7f) {
     if (promptLine.length())
       promptLine.remove(promptLine.length() - 1);
@@ -825,10 +1255,36 @@ static void wifiPromptChar(char ch)
   if (!promptLineChar(ch, star))
     return;
   if (wifiPrompt == 1) {
-    npSsid = promptLine;
+    String line = promptLine;
     promptLine = "";
+    if (!line.length()) {
+      wifiPrompt = 0;
+      Serial.println(F("Wi-Fi setup cancelled."));
+      return;
+    }
+    // With a pick list up, an all-digits line is a list number
+    // (so a purely numeric hidden SSID cannot be typed while
+    // networks are visible); anything else is a manual SSID,
+    // verbatim. With no networks found every line is an SSID.
+    bool digits = scanCount > 0;
+    for (unsigned i = 0; i < line.length(); i++)
+      if (!isdigit((unsigned char)line[i]))
+        digits = false;
+    if (digits) {
+      long pick = line.toInt();
+      if (pick < 1 || pick > scanCount) {
+        Serial.println(F("No such entry."));
+        wifiPromptPickPrompt();
+        return;
+      }
+      npSsid = scanList[pick - 1].ssid;
+      Serial.print(F("Selected: "));
+      Serial.println(npSsid);
+    } else {
+      npSsid = line;
+    }
     wifiPrompt = 2;
-    Serial.print(F("Password: "));
+    Serial.print(F("Password (blank = open): "));
     return;
   }
   wifiSsid = npSsid;
@@ -885,7 +1341,52 @@ static void printHelp()
 {
   Serial.println(F("commands: 1 = R1 only, 2 = R2 only, b = both, s = stats, "
                    "c = clear seen-table, r = forwarding on/off, "
-                   "w = WiFi setup, m = MQTT setup, h = help"));
+                   "w = WiFi setup (scan + pick), m = MQTT setup, h = help"));
+  Serial.println(F("Improv Wi-Fi provisioning is also accepted on this port."));
+}
+
+// One byte of ordinary (non-Improv) serial input: prompt lines first,
+// then the single-char commands. improvFeed() passes through every
+// byte that is not part of an Improv packet.
+static void serialChar(char ch)
+{
+  if (wifiPrompt) {
+    wifiPromptChar(ch);
+  } else if (mqttPrompt) {
+    mqttPromptChar(ch);
+  } else if (ch == 'w') {
+    wifiPromptStart();
+  } else if (ch == 'm') {
+    mqttPromptStart();
+  } else if (ch == 'r') {
+    forwardOn = !forwardOn;
+    if (!forwardOn)
+      clearTxQueue();
+    saveSettings();
+    Serial.print(F("forwarding "));
+    Serial.println(forwardOn ? F("ON") : F("OFF"));
+  } else if (ch == '1') {
+    listen1 = true;
+    listen2 = false;
+    Serial.println(F("listening: R1 only"));
+  } else if (ch == '2') {
+    listen1 = false;
+    listen2 = true;
+    Serial.println(F("listening: R2 only"));
+  } else if (ch == 'b') {
+    listen1 = true;
+    listen2 = true;
+    Serial.println(F("listening: both radios"));
+  } else if (ch == 's') {
+    printStats();
+  } else if (ch == 'c') {
+    seenClear();
+    Serial.println(F("seen-table cleared"));
+  } else if (ch == 'h') {
+    printHelp();
+  } else if (ch == '\n') {
+    promptSwallowLf = false; // LF half of the CRLF that ended a prompt
+  }
 }
 
 // FEM switch: RX only in this stage. TX lines stay LOW throughout.
@@ -907,7 +1408,9 @@ static bool beginRadio(LR1121 &radio, const SideConfig &cfg, const char *name)
   config.codingRate = cfg.cr;
   config.syncWord = 0x12; // MeshCore: LR1121 private sync word
   config.power = 22;      // HP PA state for later stages; RX-only here
-  config.preambleLength = 32; // MeshCore preambleLengthForSF(SF7) = 32
+  // MeshCore preambleLengthForSF: SF<=8 -> 32, else 16
+  // (matters now that SF9/10/11 presets are selectable).
+  config.preambleLength = cfg.sf <= 8 ? 32 : 16;
   int state = radio.begin(config);
   if (state != RADIOLIB_ERR_NONE) {
     Serial.print(F("begin FAILED, code "));
@@ -1483,15 +1986,32 @@ static void decodeAndLog(const char *side, int sideNum, uint8_t type,
 }
 
 // ---- Originated packets (web messages + adverts) -------------------------------
-static void enqueueOriginBothSides(const uint8_t *pkt, size_t len,
-                                   uint8_t hash8[8])
+// Originated packets go out on both sides, but each side's
+// copy carries that side's preset path-hash size (3 when the
+// preset does not specify one — the pre-0.9.1 behaviour, so
+// Canada/Private Fast are unchanged). The payload is built
+// once; only the path_len byte differs between the variants.
+// Each variant's hash goes into the seen-table (for these
+// payload types the dedup hash covers type+payload, so the
+// variants normally share one hash — inserting both keeps
+// that an implementation detail, not an assumption).
+static void enqueueOriginBothSides(const uint8_t *pkt, size_t len)
 {
-  seenCheckAndInsert(hash8);
   uint32_t now = millis();
   for (int side = 1; side <= 2; side++) {
+    uint8_t hb = sideCfg[side - 1].hashBytes;
+    if (hb == 0)
+      hb = 3;
+    uint8_t variant[264];
+    memcpy(variant, pkt, len);
+    variant[1] = (uint8_t)((hb - 1) << 6); // path: hb-byte hashes, 0 hops
+    uint8_t hash8[8];
+    packetHash((uint8_t)((variant[0] >> 2) & 0x0F), variant[1], variant + 2,
+               (uint16_t)(len - 2), hash8);
+    seenCheckAndInsert(hash8);
     uint32_t air = radioFor(side).getTimeOnAir(len) / 1000;
-    enqueueJob(side, KIND_ORIGIN, pkt, len, now + air + random(50, 250), air,
-               hash8, 3, 0);
+    enqueueJob(side, KIND_ORIGIN, variant, len, now + air + random(50, 250),
+               air, hash8, hb, 0);
   }
 }
 
@@ -1514,10 +2034,9 @@ static bool buildGroupTextPacket(const String &text, uint8_t *out,
   int encLen = groupEncrypt(publicSecret, payload + 1, plain, plainLen);
   size_t payloadLen = 1 + (size_t)encLen;
   out[0] = (uint8_t)((5 << 2) | 1); // GRP_TXT, FLOOD
-  out[1] = (uint8_t)((3 - 1) << 6); // path: 3-byte hashes, 0 hops
+  out[1] = 0; // path_len set per side in enqueueOriginBothSides
   memcpy(out + 2, payload, payloadLen);
   outLen = 2 + payloadLen;
-  uint8_t h[8];
   return true;
 }
 
@@ -1527,9 +2046,7 @@ static bool sendGroupText(const String &text)
   size_t len = 0;
   if (!buildGroupTextPacket(text, pkt, len))
     return false;
-  uint8_t h[8];
-  packetHash(5, pkt[1], pkt + 2, len - 2, h);
-  enqueueOriginBothSides(pkt, len, h);
+  enqueueOriginBothSides(pkt, len);
   logPush("WEB -> PUBLIC: " + stationName + ": " + text);
   Serial.print(F("web message sent on both profiles: "));
   Serial.println(text);
@@ -1559,12 +2076,10 @@ static bool sendAdvert()
   size_t payloadLen = 36 + 64 + appLen;
   uint8_t pkt[264];
   pkt[0] = (uint8_t)((4 << 2) | 1); // ADVERT, FLOOD
-  pkt[1] = (uint8_t)((3 - 1) << 6);
+  pkt[1] = 0; // path_len set per side in enqueueOriginBothSides
   memcpy(pkt + 2, payload, payloadLen);
   size_t len = 2 + payloadLen;
-  uint8_t h[8];
-  packetHash(4, pkt[1], payload, payloadLen, h);
-  enqueueOriginBothSides(pkt, len, h);
+  enqueueOriginBothSides(pkt, len);
   logPush("ADV -> sent as '" + stationName + "'");
   Serial.println(F("advert sent on both profiles"));
   return true;
@@ -1689,7 +2204,11 @@ static void handleJson()
     if (i)
       j += ",";
     j += "{\"name\":\"" + String(kProfiles[i].name) + "\",\"note\":\"" +
-         String(kProfiles[i].note) + "\"}";
+         String(kProfiles[i].note) + "\",\"freq\":" +
+         String(kProfiles[i].freqMHz, 3) + ",\"bw\":" +
+         String(kProfiles[i].bwKhz, 1) + ",\"sf\":" +
+         String(kProfiles[i].sf) + ",\"cr\":" + String(kProfiles[i].cr) +
+         ",\"hash\":" + String(kProfiles[i].hashBytes) + "}";
   }
   j += "]},";
   j += "\"sides\":[";
@@ -3126,8 +3645,7 @@ function applySettings(j){
       j.settings.profiles.forEach(function(pr,i){ sel1.add(new Option(pr.name,i)); sel2.add(new Option(pr.name,i)); });
       sel1.value=j.settings.prof1; sel2.value=j.settings.prof2;
     }
-    var note=function(){ $("pd1").textContent=j.settings.profiles[sel1.value].note+" \u00B7 "+j.sides[0].freq.toFixed(3)+" MHz \u00B7 BW "+j.sides[0].bw+" \u00B7 SF"+j.sides[0].sf+" \u00B7 CR 4/"+j.sides[0].cr;
-                           $("pd2").textContent=j.settings.profiles[sel2.value].note+" \u00B7 "+j.sides[1].freq.toFixed(3)+" MHz \u00B7 BW "+j.sides[1].bw+" \u00B7 SF"+j.sides[1].sf+" \u00B7 CR 4/"+j.sides[1].cr; };
+    var note=function(){ var f=function(sel,el){ var pr=j.settings.profiles[sel.value]; $(el).textContent=pr.note+" \u00B7 "+pr.freq.toFixed(3)+" MHz \u00B7 BW "+pr.bw+" \u00B7 SF"+pr.sf+" \u00B7 CR 4/"+pr.cr+(pr.hash?" \u00B7 "+pr.hash+"B path hash":""); }; f(sel1,"pd1"); f(sel2,"pd2"); };
     sel1.onchange=note; sel2.onchange=note; note();
     var fb=$("fwdBtn"); fb.textContent=j.forwarding?"\u25CF Forwarding ON":"\u25CB Forwarding OFF"; fb.className="fwdsw "+(j.forwarding?"on":"off");
     $("upinfo").textContent="rev "+j.rev+" \u00B7 slot "+j.ota.slot+(j.ota.otherValid?" \u00B7 previous firmware available in the other slot":" \u00B7 no fallback in the other slot");
@@ -3567,6 +4085,12 @@ void setup()
   } else {
     Serial.println(F("WiFi: not configured - press 'w' to set it up"));
   }
+  // Improv: announce the state once Wi-Fi state is known, so a
+  // flasher waiting after install (ESP Web Tools allows ~10 s)
+  // sees provisioning support. Ready here even with saved creds
+  // (the link is not up yet); wifiService announces provisioned
+  // the moment the connection lands.
+  improvSendState(improvState());
   lastStatsMs = millis();
 }
 
@@ -3594,45 +4118,13 @@ void loop()
     startRx(radio2, femRx2, "R2");
   }
 
-  if (Serial.available()) {
-    char ch = (char)Serial.read();
-    if (wifiPrompt) {
-      wifiPromptChar(ch);
-    } else if (mqttPrompt) {
-      mqttPromptChar(ch);
-    } else if (ch == 'w') {
-      wifiPromptStart();
-    } else if (ch == 'm') {
-      mqttPromptStart();
-    } else if (ch == 'r') {
-      forwardOn = !forwardOn;
-      if (!forwardOn)
-        clearTxQueue();
-      saveSettings();
-      Serial.print(F("forwarding "));
-      Serial.println(forwardOn ? F("ON") : F("OFF"));
-    } else if (ch == '1') {
-      listen1 = true;
-      listen2 = false;
-      Serial.println(F("listening: R1 only"));
-    } else if (ch == '2') {
-      listen1 = false;
-      listen2 = true;
-      Serial.println(F("listening: R2 only"));
-    } else if (ch == 'b') {
-      listen1 = true;
-      listen2 = true;
-      Serial.println(F("listening: both radios"));
-    } else if (ch == 's') {
-      printStats();
-    } else if (ch == 'c') {
-      seenClear();
-      Serial.println(F("seen-table cleared"));
-
-    } else if (ch == 'h') {
-      printHelp();
-    }
-  }
+  // Drain serial through the Improv parser; non-Improv bytes reach
+  // serialChar() (prompts + single-char commands) unchanged. The
+  // budget keeps a flooded port from starving the radios; an Improv
+  // packet is at most ~140 bytes, well inside one pass.
+  for (int budget = 512; budget > 0 && Serial.available(); budget--)
+    improvFeed((uint8_t)Serial.read());
+  improvService();
 
   if (millis() - lastStatsMs >= 30000) {
     lastStatsMs = millis();
