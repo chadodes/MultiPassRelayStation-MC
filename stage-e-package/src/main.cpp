@@ -45,8 +45,14 @@
   serial (improv-wifi.com/serial: send settings, current
   state, device info, scan) sharing UART0 with the existing
   single-char commands, and a scan-and-pick list in the 'w'
-  prompt. Both save through the same NVS + meshtoy escrow
-  path as the old typed-SSID 'w' flow.
+  prompt.
+
+  Rev 0.9.4: new Wi-Fi credentials (Improv or 'w') are tried
+  first and saved (own NVS + meshtoy escrow) only after a
+  successful connect; on failure the previous credentials are
+  restored and reconnected, nothing bad persisted (first boot:
+  nothing persisted). Mirrors the Meshtastic station 0.12.7
+  Improv behaviour, extended to 'w'.
 
   Radio parameters, verified 2026-12-05 from Chad's MeshCore
   source tree (~/workspace/lora/MeshCore):
@@ -111,7 +117,7 @@
 #include <SHA256.h>
 #include <AES.h>
 
-#define FW_REV "0.9.3"
+#define FW_REV "0.9.4"
 
 // ---- Pins ---------------------------------------------------------------
 #define LORA_SCK 25
@@ -338,14 +344,22 @@ static bool forwardOn = true;
 static String stationName = "Multipass MC";
 static bool wifiUp = false;
 static uint32_t lastWifiTryMs = 0;
+// Credential trial (0.9.4): wifiSsid/wifiPass hold unproven creds
+// while improvPending; wifiOld* is the restore point (RAM only).
+// Nothing persists until improvService() sees a connect succeed.
+static bool improvPending = false; // trial running (Improv or 'w')
+static bool trialImprov = false;   // trial came from Improv RPC
+static String wifiOldSsid, wifiOldPass;
 static bool timeValid = false;
 
 static void saveSettings()
 {
   Preferences prefs;
   prefs.begin("multipassmc", false);
-  prefs.putString("ssid", wifiSsid);
-  prefs.putString("pass", wifiPass);
+  // During a trial, other settings saves must not leak the
+  // unproven creds into NVS: write the restore point instead.
+  prefs.putString("ssid", improvPending ? wifiOldSsid : wifiSsid);
+  prefs.putString("pass", improvPending ? wifiOldPass : wifiPass);
   prefs.putString("mqhost", mqttHost);
   prefs.putUShort("mqport", mqttPort);
   prefs.putString("mquser", mqttUser);
@@ -867,9 +881,28 @@ static void collectScan()
 // to its checksum byte where possible, then answered with error 0x01.
 static void serialChar(char ch); // defined with the prompt handlers below
 static const char kImprovHdr[] = "IMPROV";
-static bool improvPending = false;   // settings received, connecting
 static bool improvSawDown = false;   // link seen down since settings
 static uint32_t improvDeadlineMs = 0;
+
+// Start trying new creds (RAM only). A retry mid-trial keeps the
+// true restore point. Caller sends Improv state 0x03 first if needed.
+static void wifiTrialStart(const String &ssid, const String &pass,
+                           bool fromImprov)
+{
+  if (!improvPending) {
+    wifiOldSsid = wifiSsid;
+    wifiOldPass = wifiPass;
+  }
+  wifiSsid = ssid;
+  wifiPass = pass;
+  improvPending = true;
+  trialImprov = fromImprov;
+  improvSawDown = false;
+  improvDeadlineMs = millis() + 15000;
+  WiFi.disconnect();
+  wifiUp = false;
+  lastWifiTryMs = millis() - 21000; // wifiService connects at once
+}
 
 static void improvSend(uint8_t type, const uint8_t *data, uint8_t len)
 {
@@ -948,21 +981,11 @@ static void improvRpc(const uint8_t *d, uint8_t len)
       ssid[a[0]] = 0;
       memcpy(pass, a + 2 + a[0], a[1 + a[0]]);
       pass[a[1 + a[0]]] = 0;
-      // Same save path as the 'w' prompt: own NVS + meshtoy escrow,
-      // saved up front (a failed attempt leaves them saved, as 'w'
-      // does, and the normal 20 s Wi-Fi retry keeps trying them).
-      wifiSsid = ssid;
-      wifiPass = pass;
-      saveSettings();
-      escrowWrite(wifiSsid, wifiPass);
-      improvPending = true;
-      improvSawDown = false;
-      improvDeadlineMs = millis() + 15000;
+      // Tried first, saved only after a successful connect
+      // (improvService decides; failure restores previous creds).
       improvSendState(0x03); // provisioning, before touching the link
       Serial.println(F("improv: Wi-Fi settings received, connecting"));
-      WiFi.disconnect();
-      wifiUp = false;
-      lastWifiTryMs = millis() - 21000; // wifiService retries at once
+      wifiTrialStart(ssid, pass, true);
       return;
     }
     case 0x02: { // request current state
@@ -1118,15 +1141,33 @@ static void improvService()
   if (WiFi.status() != WL_CONNECTED)
     improvSawDown = true; // don't credit the previous link's success
   if (improvSawDown && WiFi.status() == WL_CONNECTED &&
-      (uint32_t)WiFi.localIP() != 0) {
-    improvPending = false;
+      WiFi.SSID() == wifiSsid && (uint32_t)WiFi.localIP() != 0) {
+    improvPending = false; // proven: now it may persist
+    wifiOldSsid = "";
+    wifiOldPass = "";
+    saveSettings();
+    escrowWrite(wifiSsid, wifiPass);
     improvSendState(0x04); // provisioned
-    improvSendUrlResult();
+    if (trialImprov)
+      improvSendUrlResult();
+    Serial.print(F("Wi-Fi saved: "));
+    Serial.println(wifiSsid);
   } else if ((int32_t)(millis() - improvDeadlineMs) >= 0) {
     improvPending = false;
-    improvSendError(0x03); // unable to connect
-    improvSendState(0x02); // ready to accept new credentials
-    Serial.println(F("improv: could not connect"));
+    wifiSsid = wifiOldSsid; // restore; NVS + escrow were untouched
+    wifiPass = wifiOldPass;
+    wifiOldSsid = "";
+    wifiOldPass = "";
+    WiFi.disconnect();
+    wifiUp = false;
+    if (wifiSsid.length())
+      lastWifiTryMs = millis() - 21000; // back on the previous network
+    if (trialImprov) {
+      improvSendError(0x03); // unable to connect
+      improvSendState(0x02); // ready to accept new credentials
+    }
+    Serial.println(F("Wi-Fi connect failed - previous credentials "
+                     "restored, nothing saved"));
   }
 }
 
@@ -1166,7 +1207,8 @@ static void wifiService()
         startWeb();
         webStarted = true;
       }
-      escrowMirrorOnce();
+      if (!improvPending) // never mirror unproven trial creds
+        escrowMirrorOnce();
       if (!improvPending) // improvService sends state+URL itself
         improvSendState(0x04); // provisioned, for any listening client
     }
@@ -1212,7 +1254,10 @@ static void wifiPromptPickPrompt()
 
 static void wifiPromptStart()
 {
-  improvPending = false; // a manual setup supersedes an Improv attempt
+  if (improvPending) {
+    Serial.println(F("Wi-Fi setup in progress - try 'w' again shortly"));
+    return;
+  }
   wifiPrompt = 1;
   promptLine = "";
   promptSwallowLf = false;
@@ -1303,17 +1348,13 @@ static void wifiPromptChar(char ch)
     Serial.print(F("Password (blank = open): "));
     return;
   }
-  wifiSsid = npSsid;
-  wifiPass = promptLine;
+  String pass = promptLine;
   promptLine = "";
   wifiPrompt = 0;
-  saveSettings();
-  escrowWrite(wifiSsid, wifiPass);
-  Serial.print(F("Saved. Connecting to "));
-  Serial.println(wifiSsid);
-  WiFi.disconnect();
-  wifiUp = false;
-  lastWifiTryMs = millis() - 21000; // retry immediately
+  Serial.print(F("Trying "));
+  Serial.print(npSsid);
+  Serial.println(F(" - saved only if it connects"));
+  wifiTrialStart(npSsid, pass, false);
 }
 
 static void mqttPromptChar(char ch)
@@ -3533,7 +3574,7 @@ footer a{color:var(--cyan)}
 <section class="card">
 <div class="cardhead"><h2>Messaging</h2><span class="freq" id="msgAs" style="font-size:.78rem;letter-spacing:.16em">BROADCAST &middot; PUBLIC CHANNEL</span></div>
 <div id="msglock">
-<p class="ex">Unlock in Settings below to send.</p>
+<p class="ex">Unlock Settings to send.</p>
 </div>
 <div id="msgview" style="display:none">
 <div style="display:flex;gap:10px;align-items:center">
@@ -3544,13 +3585,13 @@ footer a{color:var(--cyan)}
 <button id="advbtn" class="btn ghost">Send advert now</button>
 <span id="msgstatus" class="ex"></span>
 </div>
-<p class="ex" style="margin-top:10px">Public channel broadcast on both profiles. Signed advert hourly, or via the button. Max 130 characters.</p>
+<p class="ex" style="margin-top:10px">Public broadcast, both profiles. Advert hourly/button. Max 130 chars.</p>
 </div>
 </section>
 <section class="card termcard">
 <div class="cardhead"><h2>Settings</h2><span class="freq" id="lockstate" style="font-size:.78rem;letter-spacing:.16em">LOCKED</span></div>
 <div id="lockview">
-<p class="ex" style="margin-bottom:12px">Stats open on the LAN; changes need the settings code.</p>
+<p class="ex" style="margin-bottom:12px">Stats open; changes need the code.</p>
 <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
 <input id="pin" type="password" inputmode="numeric" autocomplete="off" maxlength="4" placeholder="&bull;&bull;&bull;&bull;" class="pinbox">
 <button id="unlockbtn" class="btn">Unlock settings</button>
@@ -3562,7 +3603,7 @@ footer a{color:var(--cyan)}
 <div class="idrow" style="grid-template-columns:1fr">
 <div><label class="flab">Station name</label><input id="lname" type="text" maxlength="39" class="pinbox msgin"></div>
 </div>
-<p class="ex" style="margin:0 0 14px">Name other nodes see; used in adverts and Public messages. Saved below (stores + reboots).</p>
+<p class="ex" style="margin:0 0 14px">Name other nodes see. Saved below (reboots).</p>
 <div class="setgrid">
 <div class="setside">
 <h3 id="settitle1">Radio 1</h3>
@@ -3586,12 +3627,12 @@ footer a{color:var(--cyan)}
 <button id="lockbtn" class="btn ghost">Lock</button>
 <span id="savemsg" class="ex"></span>
 </div>
-<p class="ex" style="margin-top:10px">Saves to NVS and reboots. Same profile on both radios is refused.</p>
+<p class="ex" style="margin-top:10px">Saves + reboots. Same profile twice refused.</p>
 </div>
 </section>
 <section class="card termcard">
 <div class="cardhead"><h2>Firmware Update</h2><span class="freq" style="font-size:.78rem;letter-spacing:.16em">OVER-THE-AIR</span></div>
-<div id="uplock"><p class="ex">Unlock Settings to update. Writes the idle slot and reboots; settings survive. Use the -app.bin file, not the factory image.</p></div>
+<div id="uplock"><p class="ex">Unlock to update (-app.bin, not factory). Writes idle slot, reboots; settings survive.</p></div>
 <div id="upview" style="display:none">
 <p class="ex" style="margin-bottom:10px">Running: <b id="upinfo">&mdash;</b></p>
 <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
@@ -3600,7 +3641,7 @@ footer a{color:var(--cyan)}
 <span id="upmsg" class="ex"></span>
 </div>
 <div class="bar" style="margin-top:12px;display:none" id="upbarwrap"><i id="upbar"></i></div>
-<p class="ex" style="margin-top:10px">Verified before switching; a bad upload changes nothing. Serial is the recovery path.</p>
+<p class="ex" style="margin-top:10px">Bad uploads change nothing. Serial is recovery.</p>
 <div style="margin-top:8px;display:flex;gap:10px;align-items:center;flex-wrap:wrap" id="revrow">
 <button id="revbtn" class="btn ghost">Revert to the other slot</button>
 <span id="revmsg" class="ex"></span>
@@ -3611,16 +3652,16 @@ footer a{color:var(--cyan)}
 <button id="swbtn" class="btn lime">Switch</button>
 <span id="swmsg" class="ex"></span>
 </div>
-<p class="ex" style="margin-top:10px">Other firmware: other slot, no internet needed. Marketplace installs there. Manual: <a href="/flash" style="color:var(--cyan)">flash directly</a> (unlock first).</p>
+<p class="ex" style="margin-top:10px">Other firmware: other slot. Marketplace installs there. Manual: <a href="/flash" style="color:var(--cyan)">flash directly</a> (unlock first).</p>
 </div>
 </div>
 </section>
 </div>
 <section class="card">
 <div class="cardhead"><h2>Marketplace</h2><span class="freq" style="font-size:.78rem;letter-spacing:.16em">MESHTOYS</span></div>
-<div id="mplock"><p class="ex">Unlock Settings to browse MeshToys. Verified downloads go to the idle slot; Switch boots it.</p></div>
+<div id="mplock"><p class="ex">Unlock to browse MeshToys. Downloads go to the idle slot; Switch boots it.</p></div>
 <div id="mpview" style="display:none">
-<p class="ex" id="mpinfo">Catalog not loaded yet.</p>
+<p class="ex" id="mpinfo">Catalog not loaded.</p>
 <div id="mptoys"></div>
 <div class="row" style="margin-top:10px"><button id="mprefresh" class="btn">Refresh catalog</button><span id="mpmsg" class="ex"></span></div>
 <div id="mpbarwrap" style="display:none;height:8px;background:var(--line);border-radius:4px;margin-top:8px"><div id="mpbar" style="height:100%;width:0%;background:var(--lime);border-radius:4px"></div></div>
@@ -3686,7 +3727,7 @@ function applySettings(j){
     var note=function(){ var f=function(sel,el){ var pr=j.settings.profiles[sel.value]; $(el).textContent=pr.note+" \u00B7 "+pr.freq.toFixed(3)+" MHz \u00B7 BW "+pr.bw+" \u00B7 SF"+pr.sf+" \u00B7 CR 4/"+pr.cr+(pr.hash?" \u00B7 "+pr.hash+"B path hash":""); }; f(sel1,"pd1"); f(sel2,"pd2"); };
     sel1.onchange=note; sel2.onchange=note; note();
     var fb=$("fwdBtn"); fb.textContent=j.forwarding?"\u25CF Forwarding ON":"\u25CB Forwarding OFF"; fb.className="fwdsw "+(j.forwarding?"on":"off");
-    $("upinfo").textContent="rev "+j.rev+" \u00B7 slot "+j.ota.slot+(j.ota.otherValid?" \u00B7 previous firmware available in the other slot":" \u00B7 no fallback in the other slot");
+    $("upinfo").textContent="rev "+j.rev+" \u00B7 slot "+j.ota.slot+(j.ota.otherValid?" \u00B7 fallback in other slot":" \u00B7 no fallback");
     $("revrow").style.display=j.ota.otherValid?"":"none";
   }
 }
@@ -3725,7 +3766,7 @@ async function loadToys(){ try{ const j=await (await fetch("/toys")).json(); ren
 function renderToys(j){
   const info=$("mpinfo"), box=$("mptoys"); if(!info||!box) return;
   if(j.error) info.textContent="Catalog: "+j.error;
-  else if(j.fetched) info.textContent="Catalog from the MeshToys repo"+(j.updated?(" (updated "+j.updated+")"):"")+". Downloads verify against the catalog and write straight into the idle app slot; boot the result with Switch to Image in the Firmware card.";
+  else if(j.fetched) info.textContent="Catalog from the MeshToys repo"+(j.updated?(" (updated "+j.updated+")"):"")+". Downloads verify and write the idle slot; boot with Switch.";
   else info.textContent="No catalog cached yet - tap Refresh catalog (needs internet).";
   const dl=j.download||{state:"idle"};
   const busy=(dl.state==="start"||dl.state==="stream");
@@ -3738,7 +3779,7 @@ function renderToys(j){
     const vr=document.createElement("span"); vr.className="ex"; vr.textContent=" v"+t.version+" \u00B7 "+(t.size/1024).toFixed(0)+" KB"; h.appendChild(vr);
     const st=document.createElement("span"); st.style.cssText="float:right;font-weight:700";
     if(t.status==="running"){ st.textContent="Running now"; st.style.color="var(--lime)"; if(t.update) st.textContent="Running now \u00B7 update v"+t.version; }
-    else if(t.status==="installed"){ st.textContent="In the other slot (rev "+t.installedRev+")"+(t.update?" \u00B7 update v"+t.version:""); st.style.color="var(--cyan)"; }
+    else if(t.status==="installed"){ st.textContent="Other slot (rev "+t.installedRev+")"+(t.update?" \u00B7 update v"+t.version:""); st.style.color="var(--cyan)"; }
     else { st.textContent="Not installed"; st.style.color="var(--mut)"; }
     h.appendChild(st); d.appendChild(h);
     const ds=document.createElement("p"); ds.className="ex"; ds.textContent=t.desc; d.appendChild(ds);
@@ -3746,18 +3787,18 @@ function renderToys(j){
     b.disabled=busy;
     b.onclick=function(){ if(t.status==="running"&&t.update) updToy(t.id); else dlToy(t.id); };
     d.appendChild(b);
-    if(t.status==="installed"){ const lb=document.createElement("button"); lb.className="btn lime"; lb.textContent="Launch"; lb.style.marginLeft="8px"; lb.disabled=busy; lb.onclick=function(){ if(!confirm("Launch "+t.name+" v"+t.installedRev+"? The board reboots into it; this firmware stays in its slot as the way back.")) return; withEscrow().then(function(ok){ if(!ok){ $("mpmsg").textContent="WiFi credentials are needed so the launched firmware can come back online."; return; } $("mpmsg").textContent="Launching "+t.name+"..."; doSwitch("mpmsg"); }); }; d.appendChild(lb); }
+    if(t.status==="installed"){ const lb=document.createElement("button"); lb.className="btn lime"; lb.textContent="Launch"; lb.style.marginLeft="8px"; lb.disabled=busy; lb.onclick=function(){ if(!confirm("Launch "+t.name+" v"+t.installedRev+"? Board reboots into it; this firmware stays as the way back.")) return; withEscrow().then(function(ok){ if(!ok){ $("mpmsg").textContent="WiFi credentials needed for the launched firmware."; return; } $("mpmsg").textContent="Launching "+t.name+"..."; doSwitch("mpmsg"); }); }; d.appendChild(lb); }
     box.appendChild(d);
   });
   const bw=$("mpbarwrap"), bar=$("mpbar");
   if(busy){ bw.style.display=""; const pct=dl.total?Math.floor(100*dl.received/dl.total):0; bar.style.width=pct+"%"; $("mpmsg").textContent="Downloading "+(dl.id||"")+" \u2026 "+pct+"%"; if(!mpTimer) mpTimer=setInterval(loadToys,2000); }
   else { bw.style.display="none"; if(mpTimer){ clearInterval(mpTimer); mpTimer=null; }
     if(dl.state==="error") $("mpmsg").textContent="Download failed: "+(dl.error||"unknown");
-    else if(dl.state==="done") $("mpmsg").textContent="Downloaded, verified and installed in the other slot - Switch to Image in the Firmware card boots it."; }
+    else if(dl.state==="done") $("mpmsg").textContent="Installed in the other slot - Switch boots it."; }
 }
-async function dlToy(id){ $("mpmsg").textContent="Starting download\u2026"; try{ const r=await mpPost("/toy-download",{id:id}); if(r.ok){ if(!mpTimer) mpTimer=setInterval(loadToys,2000); loadToys(); } else $("mpmsg").textContent=r.error||"Could not start the download."; }catch(e){ $("mpmsg").textContent="Request failed."; } }
-async function updToy(id){ if(!(await withEscrow())){ $("mpmsg").textContent="WiFi credentials are needed so the updated firmware can come back online."; return; } mpAutoId=id; dlToy(id); }
-$("mprefresh").onclick=async function(){ $("mpmsg").textContent="Fetching catalog\u2026"; try{ const r=await mpPost("/toys-refresh",{}); if(r.ok){ $("mpmsg").textContent="Catalog refreshed."; loadToys(); } else $("mpmsg").textContent=r.error||"Refresh failed."; }catch(e){ $("mpmsg").textContent="Request failed - the device did not answer. Try again."; } };
+async function dlToy(id){ $("mpmsg").textContent="Starting download\u2026"; try{ const r=await mpPost("/toy-download",{id:id}); if(r.ok){ if(!mpTimer) mpTimer=setInterval(loadToys,2000); loadToys(); } else $("mpmsg").textContent=r.error||"Download failed to start."; }catch(e){ $("mpmsg").textContent="Request failed."; } }
+async function updToy(id){ if(!(await withEscrow())){ $("mpmsg").textContent="WiFi credentials needed for the updated firmware."; return; } mpAutoId=id; dlToy(id); }
+$("mprefresh").onclick=async function(){ $("mpmsg").textContent="Fetching catalog\u2026"; try{ const r=await mpPost("/toys-refresh",{}); if(r.ok){ $("mpmsg").textContent="Catalog refreshed."; loadToys(); } else $("mpmsg").textContent=r.error||"Refresh failed."; }catch(e){ $("mpmsg").textContent="Request failed. Try again."; } };
 loadToys();
 poll(); pollLog(); setChimeBtn(); setInterval(poll,5000); setInterval(pollLog,2500);
 $("unlockbtn").onclick=function(){
@@ -3771,7 +3812,7 @@ $("fwdBtn").onclick=function(){
 };
 $("savebtn").onclick=function(){
   mpPost("/settings",{name:$("lname").value,prof1:$("sel1").value,prof2:$("sel2").value,t1:knobVal[1],t2:knobVal[2],newpin:$("newpin").value}).then(function(j){
-    $("savemsg").textContent=j.ok?"Saved \u2014 rebooting into the new profiles\u2026":(j.error||"save failed");
+    $("savemsg").textContent=j.ok?"Saved \u2014 rebooting\u2026":(j.error||"save failed");
   }).catch(function(){ $("savemsg").textContent="Saved \u2014 rebooting\u2026"; });
 };
 $("msgsend").onclick=function(){
@@ -3789,7 +3830,7 @@ $("advbtn").onclick=function(){
 
 var PARTNER_NAME="Meshtastic";
 var mpEscrow=false;
-async function withEscrow(){ if(mpEscrow) return true; var sd=prompt("WiFi network name (SSID) for the firmware you are switching to - saved on the board so it can come back online:"); if(!sd) return false; var pw=prompt("WiFi password for "+sd+":")||""; try{ const r=await mpPost("/escrow",{ssid:sd,pass:pw}); if(r.ok){ mpEscrow=true; return true; } }catch(e){} return false; }
+async function withEscrow(){ if(mpEscrow) return true; var sd=prompt("WiFi SSID for the other firmware (saved on board):"); if(!sd) return false; var pw=prompt("WiFi password for "+sd+":")||""; try{ const r=await mpPost("/escrow",{ssid:sd,pass:pw}); if(r.ok){ mpEscrow=true; return true; } }catch(e){} return false; }
 function renderPartner(j){
   var p=j.partner||{}; var txt;
   if(p.slotPartner) txt=PARTNER_NAME+" rev "+p.slotRev+" is in the other slot \u2014 switching is just a boot flip.";
@@ -3812,15 +3853,15 @@ function verdict(el,sig0,up0){
         $(el).textContent="Switched \u2014 now running "+nm+". Reloading in "+cd+"\u2026";
         var iv2=setInterval(function(){ cd--; if(cd<=0){ clearInterval(iv2); location.reload(); } else $(el).textContent="Switched \u2014 now running "+nm+". Reloading in "+cd+"\u2026"; },1000);
       }
-      else if(tries>=12){ clearInterval(iv); $(el).textContent="Still on this firmware \u2014 the switch did not take. Try again."; }
-    }).catch(function(){ down=true; if(tries>=16){ clearInterval(iv); $(el).textContent="The device did not come back \u2014 check it on the serial console."; } });
+      else if(tries>=12){ clearInterval(iv); $(el).textContent="Still on this firmware \u2014 switch did not take."; }
+    }).catch(function(){ down=true; if(tries>=16){ clearInterval(iv); $(el).textContent="Device did not come back \u2014 check serial."; } });
   },1500);
 }
 function doSwitch(el){
   $(el).textContent="Switching...";
   sigNow(function(sig0,up0){
     fetch("/switch",{method:"POST"}).then(function(r){ return r.text().then(function(t){ return {st:r.status,t:t}; }); }).catch(function(){ return {st:0,t:""}; }).then(function(res){
-      if(res.st===403){ $(el).textContent="Switch refused - settings are locked. Unlock first."; return; }
+      if(res.st===403){ $(el).textContent="Switch refused - locked. Unlock first."; return; }
       if(res.st>=400){ var m="Switch failed (HTTP "+res.st+")."; try{ m=JSON.parse(res.t).error||m; }catch(e){} $(el).textContent=m; return; }
       $(el).textContent="Switch sent - waiting for the device to come back...";
       verdict(el,sig0,up0);
@@ -3830,7 +3871,7 @@ function doSwitch(el){
 $("swbtn").onclick=function(){
   if(!confirm("Switch to the image in the other slot? It reboots into the other firmware; this one stays in its slot as the way back.")) return;
   withEscrow().then(function(ok){
-    if(!ok){ $("swmsg").textContent="WiFi credentials are needed so the other firmware can come back online."; return; }
+    if(!ok){ $("swmsg").textContent="WiFi credentials needed for the other firmware."; return; }
     doSwitch("swmsg");
   });
 };
@@ -3843,7 +3884,7 @@ $("upbtn").onclick=function(){
   var xhr=new XMLHttpRequest(); xhr.open("POST","/update");
   $("upbarwrap").style.display="";
   xhr.upload.onprogress=function(e){ if(e.lengthComputable) $("upbar").style.width=Math.round(e.loaded*100/e.total)+"%"; };
-  xhr.onload=function(){ $("upmsg").textContent=xhr.status==200?"Uploaded \u2014 rebooting into the new firmware\u2026":"Upload failed ("+xhr.status+")."; };
+  xhr.onload=function(){ $("upmsg").textContent=xhr.status==200?"Uploaded \u2014 rebooting\u2026":"Upload failed ("+xhr.status+")."; };
   xhr.onerror=function(){ $("upmsg").textContent="Upload error."; };
   xhr.send(fd);
 };
