@@ -47,6 +47,11 @@
   single-char commands, and a scan-and-pick list in the 'w'
   prompt.
 
+  Rev 0.9.5: valid UTF-8 passes through in advert names and
+  Public text (emoji/accented names no longer render as dots);
+  invalid/control bytes still dotted. Hash-collision label now
+  reads "chan 0x11 (not public)".
+
   Rev 0.9.4: new Wi-Fi credentials (Improv or 'w') are tried
   first and saved (own NVS + meshtoy escrow) only after a
   successful connect; on failure the previous credentials are
@@ -117,7 +122,7 @@
 #include <SHA256.h>
 #include <AES.h>
 
-#define FW_REV "0.9.4"
+#define FW_REV "0.9.5"
 
 // ---- Pins ---------------------------------------------------------------
 #define LORA_SCK 25
@@ -1972,6 +1977,32 @@ static String hexPrefix(const uint8_t *b, int n)
   return out;
 }
 
+// Valid UTF-8 passes intact; invalid/control bytes become '.'
+static String cleanText(const uint8_t *b, size_t n)
+{
+  String s;
+  for (size_t i = 0; i < n && b[i];) {
+    uint8_t c = b[i];
+    int l = c < 128 ? 1 : c > 193 && c < 224 ? 2 : c > 223 && c < 240 ? 3
+            : c > 239 && c < 245 ? 4 : 0;
+    bool ok = l && c >= 32 && c != 127;
+    if (ok && l > 1) {
+      if (i + l > n) ok = false;
+      else {
+        for (int k = 1; k < l; k++)
+          if ((b[i + k] & 192) != 128) ok = false;
+        if (l == 3 && ((c == 224 && b[i + 1] < 160) ||
+                       (c == 237 && b[i + 1] > 159))) ok = false;
+        if (l == 4 && ((c == 240 && b[i + 1] < 144) ||
+                       (c == 244 && b[i + 1] > 143))) ok = false;
+      }
+    }
+    if (ok) { for (int k = 0; k < l; k++) s += (char)b[i + k]; i += l; }
+    else { s += '.'; i++; }
+  }
+  return s;
+}
+
 static void decodeAndLog(const char *side, int sideNum, uint8_t type,
                          const uint8_t *payload, size_t payloadLen,
                          float rssi, float snr)
@@ -1987,12 +2018,8 @@ static void decodeAndLog(const char *side, int sideNum, uint8_t type,
     if (flags & 0x20) off += 2;
     if (flags & 0x40) off += 2;
     String name;
-    if ((flags & 0x80) && off < appLen) {
-      for (size_t i = off; i < appLen && app[i] != 0; i++) {
-        char c = (char)app[i];
-        name += (c >= 32 && c < 127) ? c : '.';
-      }
-    }
+    if ((flags & 0x80) && off < appLen)
+      name = cleanText(app + off, appLen - off);
     static const char *kAdvTypes[] = {"node", "chat", "repeater", "room", "sensor"};
     int t = flags & 0x0F;
     line += "ADV ";
@@ -2007,19 +2034,15 @@ static void decodeAndLog(const char *side, int sideNum, uint8_t type,
     if (payload[0] == publicChanHash()) {
       uint8_t plain[192];
       int n = groupDecrypt(publicSecret, plain, payload + 1, payloadLen - 1);
-      if (n >= 6 && plain[4] == 0) {
-        String text;
-        for (int i = 5; i < n && plain[i] != 0; i++) {
-          char c = (char)plain[i];
-          text += (c >= 32 && c < 127) ? c : '.';
-        }
+      if (n >= 6 && (plain[4] >> 2) == 0) {
+        String text = cleanText(plain + 5, n - 5);
         line += "PUBLIC: " + text;
         lastPkt[sideNum - 1] = "PUB " + text;
         lastEventText = text;
         lastEventMs = millis();
       } else {
-        line += "GRP_TXT public (undecryptable)";
-        lastPkt[sideNum - 1] = "GRP_TXT public";
+        line += "GRP_TXT chan 0x11 (not public)";
+        lastPkt[sideNum - 1] = "GRP_TXT chan 0x11";
       }
     } else {
       line += "GRP_TXT chan 0x";
@@ -2201,11 +2224,11 @@ static String jsonEscape(const String &in)
 {
   String out;
   for (size_t i = 0; i < (size_t)in.length(); i++) {
-    char c = in[i];
+    unsigned char c = in[i];
     if (c == '"' || c == '\\')
       out += '\\';
-    if (c >= 32 && c < 127)
-      out += c;
+    if (c >= 32 && c != 127)
+      out += (char)c;
   }
   return out;
 }
@@ -3585,13 +3608,13 @@ footer a{color:var(--cyan)}
 <button id="advbtn" class="btn ghost">Send advert now</button>
 <span id="msgstatus" class="ex"></span>
 </div>
-<p class="ex" style="margin-top:10px">Public broadcast, both profiles. Advert hourly/button. Max 130 chars.</p>
+<p class="ex" style="margin-top:10px">Public broadcast, both profiles. Max 130 chars.</p>
 </div>
 </section>
 <section class="card termcard">
 <div class="cardhead"><h2>Settings</h2><span class="freq" id="lockstate" style="font-size:.78rem;letter-spacing:.16em">LOCKED</span></div>
 <div id="lockview">
-<p class="ex" style="margin-bottom:12px">Stats open; changes need the code.</p>
+<p class="ex" style="margin-bottom:12px">Changes need the code.</p>
 <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
 <input id="pin" type="password" inputmode="numeric" autocomplete="off" maxlength="4" placeholder="&bull;&bull;&bull;&bull;" class="pinbox">
 <button id="unlockbtn" class="btn">Unlock settings</button>
@@ -3603,7 +3626,7 @@ footer a{color:var(--cyan)}
 <div class="idrow" style="grid-template-columns:1fr">
 <div><label class="flab">Station name</label><input id="lname" type="text" maxlength="39" class="pinbox msgin"></div>
 </div>
-<p class="ex" style="margin:0 0 14px">Name other nodes see. Saved below (reboots).</p>
+<p class="ex" style="margin:0 0 14px">Name other nodes see.</p>
 <div class="setgrid">
 <div class="setside">
 <h3 id="settitle1">Radio 1</h3>
@@ -3627,12 +3650,12 @@ footer a{color:var(--cyan)}
 <button id="lockbtn" class="btn ghost">Lock</button>
 <span id="savemsg" class="ex"></span>
 </div>
-<p class="ex" style="margin-top:10px">Saves + reboots. Same profile twice refused.</p>
+<p class="ex" style="margin-top:10px">Saves + reboots.</p>
 </div>
 </section>
 <section class="card termcard">
 <div class="cardhead"><h2>Firmware Update</h2><span class="freq" style="font-size:.78rem;letter-spacing:.16em">OVER-THE-AIR</span></div>
-<div id="uplock"><p class="ex">Unlock to update (-app.bin, not factory). Writes idle slot, reboots; settings survive.</p></div>
+<div id="uplock"><p class="ex">Unlock to update (-app.bin). Writes idle slot, reboots.</p></div>
 <div id="upview" style="display:none">
 <p class="ex" style="margin-bottom:10px">Running: <b id="upinfo">&mdash;</b></p>
 <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
@@ -3641,7 +3664,7 @@ footer a{color:var(--cyan)}
 <span id="upmsg" class="ex"></span>
 </div>
 <div class="bar" style="margin-top:12px;display:none" id="upbarwrap"><i id="upbar"></i></div>
-<p class="ex" style="margin-top:10px">Bad uploads change nothing. Serial is recovery.</p>
+<p class="ex" style="margin-top:10px">Bad uploads change nothing.</p>
 <div style="margin-top:8px;display:flex;gap:10px;align-items:center;flex-wrap:wrap" id="revrow">
 <button id="revbtn" class="btn ghost">Revert to the other slot</button>
 <span id="revmsg" class="ex"></span>
@@ -3652,14 +3675,14 @@ footer a{color:var(--cyan)}
 <button id="swbtn" class="btn lime">Switch</button>
 <span id="swmsg" class="ex"></span>
 </div>
-<p class="ex" style="margin-top:10px">Other firmware: other slot. Marketplace installs there. Manual: <a href="/flash" style="color:var(--cyan)">flash directly</a> (unlock first).</p>
+<p class="ex" style="margin-top:10px">Other firmware: other slot. Manual: <a href="/flash" style="color:var(--cyan)">flash directly</a>.</p>
 </div>
 </div>
 </section>
 </div>
 <section class="card">
 <div class="cardhead"><h2>Marketplace</h2><span class="freq" style="font-size:.78rem;letter-spacing:.16em">MESHTOYS</span></div>
-<div id="mplock"><p class="ex">Unlock to browse MeshToys. Downloads go to the idle slot; Switch boots it.</p></div>
+<div id="mplock"><p class="ex">Unlock to browse MeshToys.</p></div>
 <div id="mpview" style="display:none">
 <p class="ex" id="mpinfo">Catalog not loaded.</p>
 <div id="mptoys"></div>
@@ -3835,7 +3858,7 @@ function renderPartner(j){
   var p=j.partner||{}; var txt;
   if(p.slotPartner) txt=PARTNER_NAME+" rev "+p.slotRev+" is in the other slot \u2014 switching is just a boot flip.";
   else if(p.slotValid) txt="The other slot holds a valid firmware (an older build with no marker) \u2014 switching will boot it.";
-  else txt="Nothing bootable in the other slot yet - a Marketplace download or the manual flash page puts a firmware there.";
+  else txt="Nothing bootable in the other slot yet.";
   var si=$("swinfo"); if(si) si.textContent=txt;
   var sb=$("swbtn"); if(sb){ sb.textContent="Switch to Image"; sb.disabled=!(p.slotPartner||p.slotValid); }
   mpEscrow=!!j.escrow;
