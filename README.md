@@ -16,12 +16,9 @@ path hashes, and packet-hash dedup. Both stations are
 install, and boot the other — and every other toy in the catalog —
 from its own dashboard, no serial cable required.
 
-<!-- TODO screenshot: docs/images/dashboard.png — full dashboard at
-     meshtoy.local: header pills, both per-radio cards (Canada /
-     Private Fast), and the live terminal with decoded adverts and a
-     Public-channel message. Crop or blur anything private (no LAN
-     IPs, SSIDs, coordinates, or identity hashes). -->
 ![Multipass Relay Station (MeshCore) dashboard](docs/images/dashboard.png)
+
+![Both radio cards bridging Southern California 927.875 MHz and USA 910.525 MHz](docs/images/radios-bridging.png)
 
 ## How it works
 
@@ -86,26 +83,13 @@ The station serves a live web dashboard on the LAN at
   app image directly. Revert flips back to the other slot. Upgrades
   never touch the BOOT button or the station identity.
 
-<!-- TODO screenshot: docs/images/terminal-utf8.png — close-up of the
-     Live Traffic terminal showing a decoded advert whose name
-     contains an emoji (and/or accented characters) rendering
-     correctly, plus a decoded Public-channel message. No LAN IPs,
-     SSIDs, coordinates, or identity hashes in frame. -->
 ![Live terminal — adverts and Public-channel text, UTF-8 names intact](docs/images/terminal-utf8.png)
 
 *Adverts and Public-channel messages decode in the terminal; emoji
 and accented names render as themselves.*
 
-<!-- TODO screenshot: docs/images/settings-presets.png — settings
-     unlocked (PIN entered), one radio's preset dropdown open showing
-     the 32 community presets with frequency/BW/SF/CR notes, and the
-     per-radio TX-power gain knobs (−9..+22 dBm) visible. -->
 ![Settings unlocked — preset dropdowns and TX-power gain knobs](docs/images/settings-presets.png)
 
-<!-- TODO screenshot: docs/images/marketplace.png — the Marketplace
-     card (settings unlocked) with the catalog refreshed, showing
-     running / installed / update-available states across several
-     toys. Crop or blur anything private. -->
 ![The MeshToys marketplace card in the dashboard](docs/images/marketplace.png)
 
 ## Radio presets
