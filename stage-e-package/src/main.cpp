@@ -122,7 +122,7 @@
 #include <SHA256.h>
 #include <AES.h>
 
-#define FW_REV "0.9.5"
+#define FW_REV "0.9.6"
 
 // ---- Pins ---------------------------------------------------------------
 #define LORA_SCK 25
@@ -3829,6 +3829,7 @@ $("unlockbtn").onclick=function(){
     $("lockmsg").textContent=j.ok?"Unlocked.":(j.error||"wrong code"); if(j.ok) poll();
   });
 };
+$("pin").onkeydown=function(e){ if(e.key==="Enter") $("unlockbtn").click(); };
 $("lockbtn").onclick=function(){ document.cookie="mpauth=; Max-Age=0; Path=/"; poll(); };
 $("fwdBtn").onclick=function(){
   if(!lastJson) return; mpPost("/fwd",{state:lastJson.forwarding?"off":"on"}).then(function(){ poll(); });

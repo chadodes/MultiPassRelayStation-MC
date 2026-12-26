@@ -177,7 +177,7 @@ port.
 
 ## Firmware
 
-Current release: **0.9.5** (2026-12-24) — see
+Current release: **0.9.6** (2026-12-25) — see
 [Releases](https://github.com/chadodes/MultiPassRelayStation-MC/releases)
 for the factory and app bins, and the
 [MeshToys catalog](https://meshtoys.shop) (`toys.json` is
@@ -186,7 +186,8 @@ authoritative for the app image's size and SHA-256). Recent revs:
 Wi-Fi and the `w` scan-and-pick prompt; 0.9.3 added the per-radio
 TX-power knobs; 0.9.4 made Wi-Fi credentials save-after-connect;
 0.9.5 fixed UTF-8 in terminal names/Public text and the
-`chan 0x11 (not public)` hash-collision label.
+`chan 0x11 (not public)` hash-collision label; 0.9.6 makes
+Enter submit the PIN unlock in the dashboard.
 
 Each stage of the build is a self-contained PlatformIO project in
 its own folder (`stage-a-sniffer/` … `stage-e-package/`, the current
